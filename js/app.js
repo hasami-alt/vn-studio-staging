@@ -10,6 +10,7 @@ import {
 } from './github.js';
 import { isStrongPassword } from './crypto.js';
 import {
+  GITHUB_WARN_BYTES,
   MAX_ASSET_BYTES,
   formatBytes,
   getAssetTypeLabel,
@@ -736,8 +737,11 @@ function pickAndUploadFiles(onUploaded) {
     let lastUploaded = null;
     for (const file of chosen) {
       if (file.size > MAX_ASSET_BYTES) {
-        showToast(`${file.name} больше 15 МБ`, 'error');
+        showToast(`${file.name} больше 100 МБ (лимит GitHub без LFS)`, 'error');
         continue;
+      }
+      if (file.size > GITHUB_WARN_BYTES) {
+        showToast(`${file.name} очень большой — сохранится локально, GitHub API может ограничить загрузку`);
       }
       try {
         const dataUrl = await readFileAsDataUrl(file);
