@@ -4,9 +4,11 @@ import {
   fetchFileContent,
   fetchFileHistory,
   pushFile,
+  syncAuthHashes,
   syncWithGitHub,
   testConnection
 } from './github.js';
+import { isStrongPassword } from './crypto.js';
 import {
   STATUS_LABELS,
   buildSceneGraph,
@@ -57,6 +59,7 @@ let toastTimer = null;
 let graphInstance = null;
 let boardHandle = null;
 
+const elApp = document.getElementById('app');
 const elSidebar = document.getElementById('sidebar');
 const elBottomNav = document.getElementById('bottom-nav');
 const elTopbar = document.getElementById('topbar');
@@ -99,22 +102,20 @@ function getSyncPill() {
   if (conflictCount > 0) {
     return { cls: 'is-conflict', icon: 'alert', label: `Конфликт (${conflictCount})` };
   }
-  if (!store.isGitHubConfigured()) {
-    return { cls: 'is-local', icon: 'cloudOff', label: 'Локально' };
-  }
   if (appState.syncState === 'syncing') {
-    return { cls: 'is-syncing', icon: 'sync', label: 'Синхр...' };
+    return { cls: 'is-syncing', icon: 'sync', label: 'Сохранение...' };
   }
-  if (!navigator.onLine) {
-    return { cls: 'is-offline', icon: 'cloudOff', label: dirtyCount ? `Офлайн (${dirtyCount})` : 'Офлайн' };
+  if (dirtyCount > 0 || pendingSaveTask) {
+    return {
+      cls: 'is-pending',
+      icon: navigator.onLine ? 'cloud' : 'cloudOff',
+      label: 'Не сохранено'
+    };
   }
   if (appState.syncState === 'error') {
-    return { cls: 'is-error', icon: 'alert', label: dirtyCount ? `Ошибка (${dirtyCount})` : 'Ошибка' };
+    return { cls: 'is-error', icon: 'alert', label: 'Не сохранено' };
   }
-  if (dirtyCount > 0) {
-    return { cls: 'is-pending', icon: 'cloud', label: `В очереди (${dirtyCount})` };
-  }
-  return { cls: 'is-ok', icon: 'check', label: 'GitHub' };
+  return { cls: 'is-ok', icon: 'check', label: 'Сохранено' };
 }
 
 function renderNav() {
@@ -815,6 +816,7 @@ function renderWorkspace() {
           if (t) t.textContent = nextTitle;
         },
         onChange: (fullContent, onSavedLocally) => {
+          renderTopbar(); // immediately show "Не сохранено"
           if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
           pendingSaveTask = async () => {
             pendingSaveTask = null;
@@ -823,9 +825,12 @@ function renderWorkspace() {
             renderTopbar();
             scheduleAutoPush();
           };
+          // Save right after a word/action (space/newline/punctuation) or short pause
+          const tail = fullContent.slice(-1);
+          const delay = /[\s.,!?;:\n]/.test(tail) ? 120 : 450;
           saveDebounceTimer = setTimeout(() => {
             if (pendingSaveTask) pendingSaveTask();
-          }, 250);
+          }, delay);
         },
         onJumpToScene: (targetId) => {
           const graph = buildSceneGraph(store.getFilesList());
@@ -893,9 +898,17 @@ function renderWorkspace() {
 
 function render() {
   if (!store.settings.activeProfile) {
+    // Hard gate: hide & empty workspace DOM so bypassing overlay in DevTools reveals nothing
+    destroyBoard();
+    elApp.hidden = true;
+    elSidebar.innerHTML = '';
+    elTopbar.innerHTML = '';
+    elWorkspace.innerHTML = '';
+    elBottomNav.innerHTML = '';
     renderProfileGate();
     return;
   }
+  elApp.hidden = false;
   const existingGate = document.getElementById('profile-gate');
   if (existingGate) existingGate.remove();
   renderNav();
@@ -919,21 +932,17 @@ function renderProfileGate(selectedId = null, mode = 'pick', errorText = '') {
           <div class="brand-mark">${icon('map', 18)}</div>
           <span>VN Studio</span>
         </div>
-        <h1>Выберите профиль</h1>
-        <p class="pg-sub">Записи и коммиты будут отмечаться выбранным автором.</p>
+        <h1>Вход в профиль</h1>
+        <p class="pg-sub">Выберите профиль и введите пароль. Пароль никуда не отправляется — проверяется хеш PBKDF2-SHA256.</p>
         <div class="pg-profiles">
-          ${PROFILES.map((p) => {
-            const hasPw = store.hasProfilePassword(p.id);
-            return `
-              <button type="button" class="pg-profile-btn is-${p.color}" data-pick-profile="${p.id}">
-                <span class="pg-avatar">${p.initial}</span>
-                <span class="pg-name">${p.label}</span>
-                <span class="pg-hint">${hasPw ? 'Вход по паролю' : 'Задать пароль'}</span>
-              </button>
-            `;
-          }).join('')}
+          ${PROFILES.map((p) => `
+            <button type="button" class="pg-profile-btn is-${p.color}" data-pick-profile="${p.id}">
+              <span class="pg-avatar">${p.initial}</span>
+              <span class="pg-name">${p.label}</span>
+              <span class="pg-hint">${escapeHtml(p.githubUser)}</span>
+            </button>
+          `).join('')}
         </div>
-        <p class="pg-note">Пароль хранится локально на устройстве (хеш SHA-256). Для защиты файлов в облаке используйте приватный репозиторий GitHub.</p>
         ${store.settings.activeProfile ? `<button type="button" class="btn" data-pg-cancel>Вернуться в ${escapeHtml(store.settings.activeProfile)}</button>` : ''}
       </div>
     `;
@@ -943,16 +952,13 @@ function renderProfileGate(selectedId = null, mode = 'pick', errorText = '') {
     gate.querySelectorAll('[data-pick-profile]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.getAttribute('data-pick-profile');
-        const nextMode = store.hasProfilePassword(id) ? 'login' : 'setup';
-        renderProfileGate(id, nextMode, '');
+        renderProfileGate(id, 'login', '');
       });
     });
     return;
   }
 
   const profile = PROFILES.find((p) => p.id === selectedId);
-  const isSetup = mode === 'setup';
-
   gate.innerHTML = `
     <div class="pg-card">
       <div class="pg-top">
@@ -960,61 +966,45 @@ function renderProfileGate(selectedId = null, mode = 'pick', errorText = '') {
         <span class="pg-avatar is-sm is-${profile.color}">${profile.initial}</span>
         <strong>${profile.label}</strong>
       </div>
-      <h1>${isSetup ? 'Задайте пароль' : 'Введите пароль'}</h1>
-      <p class="pg-sub">${isSetup ? `Создайте пароль для входа в профиль ${profile.label} на этом устройстве.` : `Подтвердите вход в профиль ${profile.label}.`}</p>
+      <h1>Введите пароль</h1>
+      <p class="pg-sub">Профиль ${escapeHtml(profile.label)} · GitHub: <code>${escapeHtml(profile.githubUser)}</code></p>
       <form class="form-stack" id="pg-form">
         <label class="field">
           <span>Пароль</span>
-          <input type="password" name="password" minlength="3" required autofocus autocomplete="${isSetup ? 'new-password' : 'current-password'}" placeholder="${isSetup ? 'Минимум 3 символа' : 'Пароль'}">
+          <input type="password" name="password" required autofocus autocomplete="current-password" placeholder="Пароль">
         </label>
-        ${isSetup ? `
-          <label class="field">
-            <span>Повторите пароль</span>
-            <input type="password" name="confirm" minlength="3" required autocomplete="new-password" placeholder="Ещё раз">
-          </label>
-        ` : ''}
         ${errorText ? `<div class="pg-error">${escapeHtml(errorText)}</div>` : ''}
-        <button type="submit" class="btn btn-primary pg-submit">${isSetup ? 'Сохранить и войти' : 'Войти'}</button>
+        <button type="submit" class="btn btn-primary pg-submit" id="pg-submit-btn">Войти</button>
       </form>
+      <p class="pg-note">После входа в этом браузере пароль повторно не спрашивается. GitHub-токен профиля расшифровывается только после верного пароля.</p>
     </div>
   `;
 
   gate.querySelector('[data-pg-back]').addEventListener('click', () => renderProfileGate(null, 'pick'));
   gate.querySelector('#pg-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = gate.querySelector('#pg-submit-btn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Проверка...';
     const fd = new FormData(e.target);
     const pw = String(fd.get('password') || '');
-    if (isSetup) {
-      const confirm = String(fd.get('confirm') || '');
-      if (pw.length < 3) {
-        renderProfileGate(selectedId, 'setup', 'Минимум 3 символа.');
-        return;
-      }
-      if (pw !== confirm) {
-        renderProfileGate(selectedId, 'setup', 'Пароли не совпадают.');
-        return;
-      }
-      await store.setProfilePassword(selectedId, pw);
-      await store.selectProfile(selectedId);
-      gate.remove();
-      render();
-      showToast(`Профиль ${selectedId} создан и активен`);
-    } else {
-      const ok = await store.verifyProfilePassword(selectedId, pw);
-      if (!ok) {
-        renderProfileGate(selectedId, 'login', 'Неверный пароль.');
-        return;
-      }
-      await store.selectProfile(selectedId);
-      gate.remove();
-      render();
-      showToast(`Вы вошли как ${selectedId}`);
+    const res = await store.authenticateAndSelectProfile(selectedId, pw);
+    if (!res.ok) {
+      renderProfileGate(selectedId, 'login', res.error);
+      return;
+    }
+    gate.remove();
+    render();
+    showToast(`Вы вошли как ${selectedId}`);
+    if (store.isGitHubConfigured() && navigator.onLine) {
+      triggerSync(false);
     }
   });
 }
 
 function openProfileSwitcherModal() {
   const current = store.settings.activeProfile;
+  const curProfile = PROFILES.find((p) => p.id === current);
   openModal(
     'Профиль',
     `
@@ -1027,14 +1017,14 @@ function openProfileSwitcherModal() {
                 <span class="pg-avatar is-sm is-${p.color}">${p.initial}</span>
                 <strong>${p.label}</strong>
               </span>
-              <span class="picker-id">${isCur ? 'активен' : (store.hasProfilePassword(p.id) ? 'вход по паролю' : 'задать пароль')}</span>
+              <span class="picker-id">${isCur ? 'активен' : 'вход по паролю'}</span>
             </button>
           `;
         }).join('')}
       </div>
+      <p class="modal-text">GitHub этого профиля: <code>${escapeHtml(curProfile?.githubUser || '')}</code> · вход запомнен в этом браузере.</p>
       <div class="settings-btn-row">
-        <button type="button" class="btn" id="change-pw-btn">Сменить пароль (${escapeHtml(current)})</button>
-        <button type="button" class="btn" id="lock-profile-btn">Заблокировать</button>
+        <button type="button" class="btn btn-primary" id="change-pw-btn">Сменить пароль (${escapeHtml(current)})</button>
       </div>
     `,
     (sheet) => {
@@ -1043,15 +1033,8 @@ function openProfileSwitcherModal() {
           const target = btn.getAttribute('data-switch-profile');
           closeModal();
           if (target === current) return;
-          const mode = store.hasProfilePassword(target) ? 'login' : 'setup';
-          renderProfileGate(target, mode, '');
+          renderProfileGate(target, 'login', '');
         });
-      });
-      sheet.querySelector('#lock-profile-btn').addEventListener('click', async () => {
-        closeModal();
-        destroyBoard();
-        await store.lockProfile();
-        renderProfileGate(null, 'pick');
       });
       sheet.querySelector('#change-pw-btn').addEventListener('click', () => {
         closeModal();
@@ -1066,21 +1049,22 @@ function openChangePasswordModal(profileId) {
     `Смена пароля (${profileId})`,
     `
       <form class="form-stack" id="change-pw-form">
+        <p class="modal-text">Минимум 8 символов, заглавная и строчная буквы и цифра. В приватный GitHub уйдёт только новый хеш PBKDF2-SHA256, сам пароль никуда не отправляется.</p>
         <label class="field">
           <span>Текущий пароль</span>
           <input type="password" name="oldPw" required autocomplete="current-password">
         </label>
         <label class="field">
           <span>Новый пароль</span>
-          <input type="password" name="newPw" minlength="3" required autocomplete="new-password">
+          <input type="password" name="newPw" minlength="8" required autocomplete="new-password">
         </label>
         <label class="field">
           <span>Повторите новый пароль</span>
-          <input type="password" name="confirmPw" minlength="3" required autocomplete="new-password">
+          <input type="password" name="confirmPw" minlength="8" required autocomplete="new-password">
         </label>
         <div class="modal-actions">
           <button type="button" class="btn" data-cancel>Отмена</button>
-          <button type="submit" class="btn btn-primary">Обновить</button>
+          <button type="submit" class="btn btn-primary">Обновить пароль</button>
         </div>
       </form>
     `,
@@ -1092,18 +1076,24 @@ function openChangePasswordModal(profileId) {
         const oldPw = String(fd.get('oldPw') || '');
         const newPw = String(fd.get('newPw') || '');
         const confirmPw = String(fd.get('confirmPw') || '');
-        const ok = await store.verifyProfilePassword(profileId, oldPw);
-        if (!ok) {
-          showToast('Неверный текущий пароль', 'error');
+        if (!isStrongPassword(newPw)) {
+          showToast('Нужно 8+ символов: заглавная, строчная и цифра', 'error');
           return;
         }
-        if (newPw.length < 3 || newPw !== confirmPw) {
-          showToast('Новые пароли не совпадают или короче 3 символов', 'error');
+        if (newPw !== confirmPw) {
+          showToast('Новые пароли не совпадают', 'error');
           return;
         }
-        await store.setProfilePassword(profileId, newPw);
+        const res = await store.changeProfilePassword(profileId, oldPw, newPw);
+        if (!res.ok) {
+          showToast(res.error, 'error');
+          return;
+        }
         closeModal();
         showToast('Пароль обновлён');
+        if (store.isGitHubConfigured() && navigator.onLine) {
+          syncAuthHashes(store).catch(() => {});
+        }
       });
     }
   );
@@ -1147,7 +1137,7 @@ function scheduleAutoPush() {
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
     triggerSync(false);
-  }, 3000);
+  }, 1500);
 }
 
 async function triggerSync(manual = false) {
@@ -1616,103 +1606,87 @@ function openNewItemModal(kind, defaultGroup = 'Старт') {
 }
 
 async function openHistoryModal(file) {
-  const localSnaps = await store.getSnapshots(file.path);
+  if (!store.isGitHubConfigured()) {
+    openModal(
+      'История версий',
+      `
+        <p class="modal-text">История версий хранится в приватном репозитории <code>${escapeHtml(store.settings.owner)}/${escapeHtml(store.settings.repo)}</code>. Подключите токен вашего профиля в настройках.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Понятно</button>
+          <button type="button" class="btn btn-primary" data-go-settings>Настройки</button>
+        </div>
+      `,
+      (sheet) => {
+        sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+        sheet.querySelector('[data-go-settings]').addEventListener('click', () => {
+          closeModal();
+          openSettingsModal();
+        });
+      }
+    );
+    return;
+  }
 
   openModal(
     'История версий',
-    `<div id="history-root"><p class="modal-text">Загрузка версий...</p></div>`,
+    `<div id="history-root"><p class="modal-text">Загрузка версий из GitHub...</p></div>`,
     async (sheet) => {
       const root = sheet.querySelector('#history-root');
-      let remoteCommits = [];
-      let remoteErr = '';
-
-      if (store.isGitHubConfigured() && navigator.onLine) {
-        try {
-          remoteCommits = await fetchFileHistory(store.settings, file.path);
-        } catch (err) {
-          remoteErr = err.message || 'Не удалось загрузить историю с GitHub';
+      try {
+        const commits = await fetchFileHistory(store.getGitHubSettings(), file.path);
+        if (!commits.length) {
+          root.innerHTML = `<div class="empty-state"><p>Для этого файла пока нет сохранённых версий в GitHub.</p></div>`;
+          return;
         }
-      } else if (!store.isGitHubConfigured()) {
-        remoteErr = 'GitHub не подключён — показаны локальные снимки на этом устройстве.';
-      } else {
-        remoteErr = 'Нет интернета — показаны локальные снимки на этом устройстве.';
-      }
-
-      const renderDiffPanel = (oldContent, labelText) => {
-        const previewEl = root.querySelector('#history-preview');
-        const diff = simpleLineDiff(oldContent, file.content);
-        previewEl.innerHTML = `
-          <div class="diff-header">
-            <strong>${escapeHtml(labelText)} → текущая</strong>
-            <button type="button" class="btn btn-primary btn-sm" id="restore-version-btn">Восстановить</button>
+        root.innerHTML = `
+          <div class="history-list">
+            ${commits.map((c) => `
+              <button type="button" class="history-row" data-commit="${escapeHtml(c.sha)}">
+                <div class="row-main">
+                  <div class="row-title">${escapeHtml(c.message)}</div>
+                  <div class="row-sub">${escapeHtml(c.author)} · ${escapeHtml(formatTime(c.date))}</div>
+                </div>
+                <div class="row-meta"><code>${escapeHtml(c.shortSha)}</code></div>
+              </button>
+            `).join('')}
           </div>
-          <div class="diff-view">
-            ${diff.map((line) => `<div class="diff-line is-${line.type}">${line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' ')} ${escapeHtml(line.text)}</div>`).join('')}
-          </div>
+          <div id="history-preview"></div>
         `;
-        previewEl.querySelector('#restore-version-btn').addEventListener('click', async () => {
-          await store.saveLocalEdit(file.path, oldContent, 'restore');
-          closeModal();
-          showToast('Версия восстановлена');
-          if (appState.activeFilePath === file.path && appState.activeEditorHandle) {
-            appState.activeEditorHandle.setContent(oldContent);
-          }
-          scheduleAutoPush();
+
+        root.querySelectorAll('[data-commit]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const sha = btn.getAttribute('data-commit');
+            const previewEl = root.querySelector('#history-preview');
+            previewEl.innerHTML = `<p class="modal-text">Загрузка версии...</p>`;
+            try {
+              const oldData = await fetchFileContent(store.getGitHubSettings(), file.path, sha);
+              const diff = simpleLineDiff(oldData.content, file.content);
+              previewEl.innerHTML = `
+                <div class="diff-header">
+                  <strong>Коммит ${escapeHtml(sha.slice(0, 7))} → текущая</strong>
+                  <button type="button" class="btn btn-primary btn-sm" id="restore-version-btn">Восстановить</button>
+                </div>
+                <div class="diff-view">
+                  ${diff.map((line) => `<div class="diff-line is-${line.type}">${line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' ')} ${escapeHtml(line.text)}</div>`).join('')}
+                </div>
+              `;
+              previewEl.querySelector('#restore-version-btn').addEventListener('click', async () => {
+                await store.saveLocalEdit(file.path, oldData.content);
+                closeModal();
+                showToast('Версия восстановлена');
+                if (appState.activeFilePath === file.path && appState.activeEditorHandle) {
+                  appState.activeEditorHandle.setContent(oldData.content);
+                }
+                scheduleAutoPush();
+              });
+            } catch (err) {
+              previewEl.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
+            }
+          });
         });
-      };
-
-      const localHtml = localSnaps.length ? `
-        <div class="settings-section-title" style="margin-bottom:6px">Локальные снимки (${localSnaps.length})</div>
-        <div class="history-list" style="margin-bottom:14px">
-          ${localSnaps.map((s, idx) => `
-            <button type="button" class="history-row" data-snap-idx="${idx}">
-              <div class="row-main">
-                <div class="row-title">${escapeHtml(s.reason === 'restore' ? 'Перед восстановлением' : (s.reason === 'before_delete' ? 'Перед удалением' : 'Автоснимок'))}</div>
-                <div class="row-sub">${escapeHtml(s.author || 'локально')} · ${escapeHtml(formatTime(s.createdAt))}</div>
-              </div>
-              <div class="row-meta">${countWords(s.content)} сл.</div>
-            </button>
-          `).join('')}
-        </div>
-      ` : '';
-
-      const remoteHtml = remoteCommits.length ? `
-        <div class="settings-section-title" style="margin-bottom:6px">Версии в приватном GitHub (${remoteCommits.length})</div>
-        <div class="history-list">
-          ${remoteCommits.map((c) => `
-            <button type="button" class="history-row" data-commit="${escapeHtml(c.sha)}">
-              <div class="row-main">
-                <div class="row-title">${escapeHtml(c.message)}</div>
-                <div class="row-sub">${escapeHtml(c.author)} · ${escapeHtml(formatTime(c.date))}</div>
-              </div>
-              <div class="row-meta"><code>${escapeHtml(c.shortSha)}</code></div>
-            </button>
-          `).join('')}
-        </div>
-      ` : (remoteErr ? `<p class="modal-text">${escapeHtml(remoteErr)}</p>` : '');
-
-      root.innerHTML = `${localHtml}${remoteHtml || (!localSnaps.length ? '<div class="empty-state"><p>Пока нет сохранённых версий.</p></div>' : '')}<div id="history-preview"></div>`;
-
-      root.querySelectorAll('[data-snap-idx]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const snap = localSnaps[Number(btn.getAttribute('data-snap-idx'))];
-          if (snap) renderDiffPanel(snap.content, `Снимок ${formatTime(snap.createdAt)}`);
-        });
-      });
-
-      root.querySelectorAll('[data-commit]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const sha = btn.getAttribute('data-commit');
-          const previewEl = root.querySelector('#history-preview');
-          previewEl.innerHTML = `<p class="modal-text">Загрузка версии...</p>`;
-          try {
-            const oldData = await fetchFileContent(store.settings, file.path, sha);
-            renderDiffPanel(oldData.content, `Коммит ${sha.slice(0, 7)}`);
-          } catch (err) {
-            previewEl.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
-          }
-        });
-      });
+      } catch (err) {
+        root.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
+      }
     },
     true
   );
@@ -1825,42 +1799,34 @@ function openAiExportModal() {
 
 function openSettingsModal() {
   const s = store.settings;
+  const curProfile = PROFILES.find((p) => p.id === s.activeProfile);
   openModal(
     'Настройки и GitHub',
     `
       <form class="form-stack" id="settings-form">
-        <div class="settings-section-title">Синхронизация через GitHub</div>
+        <div class="settings-section-title">Приватное хранилище (профиль: ${escapeHtml(s.activeProfile)} · GitHub: ${escapeHtml(curProfile?.githubUser || '')})</div>
         <div class="form-row-2">
           <label class="field">
-            <span>Владелец (логин GitHub)</span>
-            <input type="text" name="owner" value="${escapeHtml(s.owner)}" placeholder="username" autocomplete="off">
+            <span>Владелец репозитория</span>
+            <input type="text" name="owner" value="${escapeHtml(s.owner)}" placeholder="hasami-alt" autocomplete="off">
           </label>
           <label class="field">
             <span>Репозиторий</span>
-            <input type="text" name="repo" value="${escapeHtml(s.repo)}" placeholder="my-vn-script" autocomplete="off">
-          </label>
-        </div>
-        <div class="form-row-2">
-          <label class="field">
-            <span>Ветка</span>
-            <input type="text" name="branch" value="${escapeHtml(s.branch || 'main')}" autocomplete="off">
-          </label>
-          <label class="field">
-            <span>Ваше имя (для коммитов)</span>
-            <input type="text" name="authorName" value="${escapeHtml(s.authorName)}" placeholder="Саша" autocomplete="off">
+            <input type="text" name="repo" value="${escapeHtml(s.repo)}" placeholder="vn-studio-backup" autocomplete="off">
           </label>
         </div>
         <label class="field">
-          <span>GitHub Token (Fine-grained PAT, права Contents: Read & Write)</span>
-          <input type="password" name="token" value="${escapeHtml(s.token)}" placeholder="github_pat_..." autocomplete="off">
+          <span>Личный Fine-grained Token для ${escapeHtml(curProfile?.githubUser || '')} (доступ ТОЛЬКО к vn-studio-backup: Contents Read & Write)</span>
+          <input type="password" name="token" value="${escapeHtml(store.activeToken)}" placeholder="github_pat_..." autocomplete="off">
         </label>
+        <p class="settings-footnote">Токен шифруется в браузере (AES-GCM 256) ключом из вашего пароля и расшифровывается только после входа.</p>
         <label class="check-field">
           <input type="checkbox" name="appendOnlyBackup" ${s.appendOnlyBackup !== false ? 'checked' : ''}>
           <span>Только автосохранение с версиями (не удалять файлы из резервного репо — переносить в 99_Archive)</span>
         </label>
         <label class="check-field">
           <input type="checkbox" name="autoSync" ${s.autoSync ? 'checked' : ''}>
-          <span>Автоматически сохранять в GitHub через 3 сек после правки</span>
+          <span>Автоматически сохранять после действия</span>
         </label>
 
         <div class="settings-btn-row">
@@ -1894,32 +1860,30 @@ function openSettingsModal() {
     `,
     (sheet) => {
       const form = sheet.querySelector('#settings-form');
-      const readPatch = () => {
+      const applyForm = async () => {
         const fd = new FormData(form);
-        return {
-          owner: String(fd.get('owner') || '').trim(),
-          repo: String(fd.get('repo') || '').trim(),
-          branch: String(fd.get('branch') || 'main').trim() || 'main',
-          authorName: String(fd.get('authorName') || '').trim(),
-          token: String(fd.get('token') || '').trim(),
+        await store.saveSettings({
+          owner: String(fd.get('owner') || '').trim() || 'hasami-alt',
+          repo: String(fd.get('repo') || '').trim() || 'vn-studio-backup',
+          branch: 'main',
           appendOnlyBackup: Boolean(form.querySelector('[name="appendOnlyBackup"]').checked),
           autoSync: Boolean(form.querySelector('[name="autoSync"]').checked)
-        };
+        });
+        await store.setProfileToken(store.settings.activeProfile, String(fd.get('token') || '').trim());
       };
 
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        await store.saveSettings(readPatch());
+        await applyForm();
         closeModal();
         showToast('Настройки сохранены');
         renderTopbar();
       });
 
       sheet.querySelector('#test-gh-btn').addEventListener('click', async () => {
-        const patch = readPatch();
-        await store.saveSettings(patch);
+        await applyForm();
         try {
-          const info = await testConnection(store.settings);
+          const info = await testConnection(store.getGitHubSettings());
           showToast(`Подключено к ${info.fullName}`);
           await triggerSync(true);
           closeModal();
@@ -1951,19 +1915,19 @@ function openSettingsModal() {
       });
 
       sheet.querySelector('#push-starter-btn').addEventListener('click', async () => {
-        const patch = readPatch();
-        await store.saveSettings(patch);
+        await applyForm();
         if (!store.isGitHubConfigured()) {
-          showToast('Сначала заполните GitHub репозиторий и токен', 'error');
+          showToast('Сначала вставьте ваш GitHub токен', 'error');
           return;
         }
         try {
-          await testConnection(store.settings);
+          const ghSettings = store.getGitHubSettings();
+          await testConnection(ghSettings);
           const files = store.getFilesList(false);
           for (const f of files) {
             if (!f.baseSha) {
               try {
-                const res = await pushFile(store.settings, f, `Init ${f.path}`);
+                const res = await pushFile(ghSettings, f, `Init ${f.path}`);
                 await store.putFileRecord({ ...f, baseSha: res.sha, dirty: false, isNew: false, lastSyncedAt: Date.now() });
               } catch (err) {
                 if (err.code !== 'CONFLICT') throw err;
