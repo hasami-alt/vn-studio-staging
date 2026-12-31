@@ -17,6 +17,7 @@
 
 - **Рабочий сайт (Production):** https://hasami-alt.github.io/vn-studio/ (репозиторий `hasami-alt/vn-studio`, ветка `main`)
 - **Тестовый сайт (Staging):** https://hasami-alt.github.io/vn-studio-staging/ (отдельная база IndexedDB `vn-studio-staging-db` — проверка правок не трогает рабочий сценарий!)
+- **Архив старых версий сайта:** `hasami-alt/vn-studio-archive` (`PRIVATE`, снимки предыдущих версий сайта `snapshots/YYYY-MM-DD_vN/` перед каждой правкой ИИ)
 - **Приватное резервное хранилище:** `hasami-alt/vn-studio-backup` (`PRIVATE`, режим `append-only` — только автосохранения с версиями, удалённые сцены переносятся в `99_Archive/`)
 - **Правила для ИИ:** см. [AI_RULES.md](./AI_RULES.md)
 
