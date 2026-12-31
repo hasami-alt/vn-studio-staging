@@ -54,6 +54,7 @@ export const DEFAULT_SETTINGS = {
   autoSync: true,
   customTabs: [], // [{ id, label, folder }]
   docCategories: DEFAULT_DOC_CATEGORIES.map((c) => ({ ...c })),
+  workspaceConfigUpdatedAt: 0,
   theme: 'light',
   lastSyncAt: null,
   projectName: 'Новый проект'
@@ -165,6 +166,23 @@ class Store {
     if (!initialized && this.files.size === 0) {
       await this.seedStarterFiles(false);
       await this.setMeta('initialized', true);
+      await this.setMeta('rulesSeeded', true);
+    } else if (!this.files.has('00_Meta/rules.md') && !(await this.getMeta('rulesSeeded'))) {
+      const rulesTemplate = STARTER_FILES.find((f) => f.path === '00_Meta/rules.md');
+      if (rulesTemplate) {
+        await this.putFileRecord({
+          path: rulesTemplate.path,
+          content: rulesTemplate.content,
+          baseSha: null,
+          dirty: false,
+          isNew: true,
+          deleted: false,
+          conflict: null,
+          updatedAt: Date.now(),
+          lastSyncedAt: null
+        });
+      }
+      await this.setMeta('rulesSeeded', true);
     }
     this.emit('init');
   }
@@ -259,7 +277,13 @@ class Store {
   }
 
   async saveSettings(patch) {
-    this.settings = { ...this.settings, ...patch };
+    const next = { ...this.settings, ...patch };
+    if (patch.customTabs !== undefined || patch.docCategories !== undefined) {
+      if (patch.workspaceConfigUpdatedAt === undefined) {
+        next.workspaceConfigUpdatedAt = Date.now();
+      }
+    }
+    this.settings = next;
     await this.setMeta('settings', this.settings);
     this.emit('settings');
   }
