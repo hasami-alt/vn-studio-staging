@@ -1,0 +1,2064 @@
+import { icon } from './icons.js';
+import { IS_STAGING, PROFILES, store } from './store.js';
+import {
+  fetchFileContent,
+  fetchFileHistory,
+  pushFile,
+  syncWithGitHub,
+  testConnection
+} from './github.js';
+import {
+  STATUS_LABELS,
+  buildSceneGraph,
+  countWords,
+  escapeHtml,
+  getCategory,
+  getDocGroup,
+  parseDocument,
+  serializeDocument,
+  simpleLineDiff,
+  slugifyId
+} from './parser.js';
+import { GraphView } from './graph.js';
+import { renderEditorView } from './editor.js';
+import { renderBranchBoard } from './board.js';
+import { openPlayer } from './player.js';
+import { insertAtCursor } from './editor.js';
+
+const NAV_ITEMS = [
+  { id: 'scenes', label: 'Сцены', iconName: 'scenes' },
+  { id: 'map', label: 'Карта', iconName: 'map' },
+  { id: 'characters', label: 'Персонажи', iconName: 'users' },
+  { id: 'docs', label: 'Документы', iconName: 'docs' }
+];
+
+const appState = {
+  tab: 'scenes',
+  activeFilePath: null,
+  activeBranch: null, // when set, opens Branch Board for that branch/group
+  branchViewMode: 'squares', // squares | schema
+  focusCardId: null,
+  mapFilter: 'ALL',
+  listFilter: 'ALL',
+  searchQuery: '',
+  searchOpen: false,
+  syncState: 'idle', // idle | syncing | error
+  syncError: '',
+  selectedNodeId: null,
+  selectedNodeMissing: false,
+  activeEditorHandle: null
+};
+
+let pushTimer = null;
+let saveDebounceTimer = null;
+let pendingSaveTask = null;
+let retryInterval = null;
+let toastTimer = null;
+let graphInstance = null;
+let boardHandle = null;
+
+const elSidebar = document.getElementById('sidebar');
+const elBottomNav = document.getElementById('bottom-nav');
+const elTopbar = document.getElementById('topbar');
+const elWorkspace = document.getElementById('workspace');
+const elModalRoot = document.getElementById('modal-root');
+const elPlayerRoot = document.getElementById('player-root');
+const elToastRoot = document.getElementById('toast-root');
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute('content', theme === 'dark' ? '#12151a' : '#1e4d8c');
+}
+
+function showToast(text, kind = 'info') {
+  if (toastTimer) clearTimeout(toastTimer);
+  elToastRoot.innerHTML = `<div class="toast is-${kind}">${escapeHtml(text)}</div>`;
+  toastTimer = setTimeout(() => {
+    elToastRoot.innerHTML = '';
+  }, 3000);
+}
+
+function formatTime(ts) {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleString('ru-RU', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return '';
+  }
+}
+
+function getSyncPill() {
+  const dirtyCount = store.getDirtyFiles().length;
+  const conflictCount = store.getConflictFiles().length;
+  if (conflictCount > 0) {
+    return { cls: 'is-conflict', icon: 'alert', label: `Конфликт (${conflictCount})` };
+  }
+  if (!store.isGitHubConfigured()) {
+    return { cls: 'is-local', icon: 'cloudOff', label: 'Локально' };
+  }
+  if (appState.syncState === 'syncing') {
+    return { cls: 'is-syncing', icon: 'sync', label: 'Синхр...' };
+  }
+  if (!navigator.onLine) {
+    return { cls: 'is-offline', icon: 'cloudOff', label: dirtyCount ? `Офлайн (${dirtyCount})` : 'Офлайн' };
+  }
+  if (appState.syncState === 'error') {
+    return { cls: 'is-error', icon: 'alert', label: dirtyCount ? `Ошибка (${dirtyCount})` : 'Ошибка' };
+  }
+  if (dirtyCount > 0) {
+    return { cls: 'is-pending', icon: 'cloud', label: `В очереди (${dirtyCount})` };
+  }
+  return { cls: 'is-ok', icon: 'check', label: 'GitHub' };
+}
+
+function renderNav() {
+  const navHtml = NAV_ITEMS.map((item) => {
+    const active = !appState.activeFilePath && !appState.activeBranch && appState.tab === item.id;
+    return `
+      <button type="button" class="nav-btn ${active ? 'is-active' : ''}" data-nav="${item.id}" aria-current="${active ? 'page' : 'false'}">
+        ${icon(item.iconName, 20)}
+        <span>${item.label}</span>
+      </button>
+    `;
+  }).join('');
+
+  elSidebar.innerHTML = `
+    <div class="brand-block">
+      <div class="brand-mark">${icon('map', 18)}</div>
+      <div class="brand-name">VN Studio</div>
+    </div>
+    <nav class="sidebar-nav">${navHtml}</nav>
+    <div class="sidebar-bottom">
+      <button type="button" class="sidebar-util" data-open-ai-export>
+        ${icon('sparkles', 18)}<span>Экспорт для ИИ</span>
+      </button>
+      <button type="button" class="sidebar-util" data-open-settings>
+        ${icon('settings', 18)}<span>Настройки</span>
+      </button>
+    </div>
+  `;
+
+  elBottomNav.innerHTML = navHtml;
+  elBottomNav.hidden = Boolean(appState.activeFilePath || appState.activeBranch);
+
+  document.querySelectorAll('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      destroyBoard();
+      appState.activeFilePath = null;
+      appState.activeBranch = null;
+      appState.activeEditorHandle = null;
+      appState.tab = btn.getAttribute('data-nav');
+      appState.searchOpen = false;
+      appState.searchQuery = '';
+      render();
+    });
+  });
+
+  elSidebar.querySelector('[data-open-settings]')?.addEventListener('click', openSettingsModal);
+  elSidebar.querySelector('[data-open-ai-export]')?.addEventListener('click', openAiExportModal);
+}
+
+function renderTopbar() {
+  const pill = getSyncPill();
+  const activeFile = appState.activeFilePath ? store.getFile(appState.activeFilePath) : null;
+
+  let leftHtml;
+  if (activeFile) {
+    const parsed = parseDocument(activeFile.content, activeFile.path);
+    const title = parsed.meta.title || parsed.meta.name || activeFile.path.split('/').pop();
+    leftHtml = `
+      <button type="button" class="icon-btn back-btn" data-go-back aria-label="Назад">${icon('back', 22)}</button>
+      <h1 class="topbar-title is-file" id="topbar-title">${escapeHtml(title)}</h1>
+    `;
+  } else if (appState.activeBranch) {
+    const bLabel = appState.activeBranch === 'ALL' ? 'Все сцены' : appState.activeBranch;
+    leftHtml = `
+      <button type="button" class="icon-btn back-btn" data-go-back-branch aria-label="Назад">${icon('back', 22)}</button>
+      <h1 class="topbar-title is-file">${escapeHtml(bLabel)}</h1>
+    `;
+  } else if (appState.searchOpen) {
+    leftHtml = `
+      <button type="button" class="icon-btn" data-close-search aria-label="Закрыть поиск">${icon('back', 20)}</button>
+      <input type="search" id="global-search" class="topbar-search" placeholder="Поиск по сценам, персам, тексту..." value="${escapeHtml(appState.searchQuery)}" autofocus>
+    `;
+  } else {
+    const tabTitle = {
+      scenes: 'Сцены',
+      map: 'Карта веток',
+      characters: 'Персонажи',
+      docs: 'Документы'
+    }[appState.tab] || 'VN Studio';
+    leftHtml = `<h1 class="topbar-title">${tabTitle}</h1>`;
+  }
+
+  const activeProfile = store.settings.activeProfile;
+  const profileObj = PROFILES.find((p) => p.id === activeProfile);
+
+  elTopbar.innerHTML = `
+    <div class="topbar-left">${leftHtml}${IS_STAGING ? '<span class="staging-pill" title="Тестовый сайт — отдельная локальная база">ТЕСТ</span>' : ''}</div>
+    <div class="topbar-right">
+      ${appState.activeBranch && !activeFile ? `
+        <button type="button" class="btn btn-primary btn-sm" data-play-branch title="Запустить прочитку">
+          ${icon('play', 14)}<span>Проиграть</span>
+        </button>
+      ` : ''}
+      <button type="button" class="sync-pill ${pill.cls}" data-sync-click title="${escapeHtml(appState.syncError || 'Статус синхронизации')}">
+        ${icon(pill.icon, 15, pill.cls === 'is-syncing' ? 'spin' : '')}
+        <span>${pill.label}</span>
+      </button>
+      ${profileObj ? `
+        <button type="button" class="profile-chip is-${profileObj.color}" data-open-profiles title="Профиль: ${profileObj.label}" aria-label="Профиль: ${profileObj.label}">
+          <span class="pc-avatar">${profileObj.initial}</span>
+          <span class="pc-label">${profileObj.label}</span>
+        </button>
+      ` : ''}
+      ${!activeFile && !appState.activeBranch && !appState.searchOpen ? `
+        <button type="button" class="icon-btn" data-open-search aria-label="Поиск" title="Поиск">${icon('search', 19)}</button>
+      ` : ''}
+      <button type="button" class="icon-btn mobile-only" data-open-settings aria-label="Настройки" title="Настройки">${icon('settings', 19)}</button>
+    </div>
+  `;
+
+  elTopbar.querySelector('[data-open-profiles]')?.addEventListener('click', openProfileSwitcherModal);
+
+  elTopbar.querySelector('[data-go-back]')?.addEventListener('click', () => {
+    appState.activeFilePath = null;
+    appState.activeEditorHandle = null;
+    render();
+  });
+
+  elTopbar.querySelector('[data-go-back-branch]')?.addEventListener('click', () => {
+    destroyBoard();
+    appState.activeBranch = null;
+    render();
+  });
+
+  elTopbar.querySelector('[data-play-branch]')?.addEventListener('click', () => {
+    const graph = buildSceneGraph(store.getFilesList());
+    const branchNodes = appState.activeBranch === 'ALL'
+      ? graph.nodes
+      : graph.nodes.filter((n) => n.group === appState.activeBranch);
+    const startNode = branchNodes.find((n) => n.entry) || branchNodes[0];
+    if (startNode) launchPlaytest(startNode.id);
+    else showToast('В ветке пока нет сцен');
+  });
+
+  elTopbar.querySelector('[data-open-search]')?.addEventListener('click', () => {
+    appState.searchOpen = true;
+    renderTopbar();
+    renderWorkspace();
+    elTopbar.querySelector('#global-search')?.focus();
+  });
+
+  elTopbar.querySelector('[data-close-search]')?.addEventListener('click', () => {
+    appState.searchOpen = false;
+    appState.searchQuery = '';
+    render();
+  });
+
+  const searchInput = elTopbar.querySelector('#global-search');
+  if (searchInput) {
+    searchInput.addEventListener('input', () => {
+      appState.searchQuery = searchInput.value;
+      renderWorkspace();
+    });
+  }
+
+  elTopbar.querySelector('[data-sync-click]')?.addEventListener('click', () => {
+    if (!store.isGitHubConfigured()) {
+      openSettingsModal();
+    } else {
+      triggerSync(true);
+    }
+  });
+
+  elTopbar.querySelector('[data-open-settings]')?.addEventListener('click', openSettingsModal);
+}
+
+function getAllCharacters() {
+  const names = new Set();
+  const charFiles = store.getFilesList().filter((f) => getCategory(f.path) === 'character');
+  for (const f of charFiles) {
+    const { meta } = parseDocument(f.content, f.path);
+    if (meta.name) names.add(String(meta.name));
+    else if (meta.title) names.add(String(meta.title));
+  }
+  return Array.from(names);
+}
+
+function destroyBoard() {
+  if (boardHandle) {
+    boardHandle.destroy();
+    boardHandle = null;
+  }
+}
+
+function launchPlaytest(startSceneId) {
+  const getSceneById = (id) => {
+    const graph = buildSceneGraph(store.getFilesList());
+    const found = graph.nodes.find((n) => n.id === id);
+    if (!found) return null;
+    const f = store.getFile(found.path);
+    if (!f) return null;
+    return { ...found, content: f.content };
+  };
+
+  openPlayer(elPlayerRoot, startSceneId, getSceneById, {
+    onEditScene: (id) => {
+      const graph = buildSceneGraph(store.getFilesList());
+      const found = graph.nodes.find((n) => n.id === id);
+      if (found) {
+        if (appState.activeBranch) {
+          appState.focusCardId = id;
+          appState.branchViewMode = 'squares';
+          appState.activeFilePath = null;
+          render();
+        } else {
+          openFile(found.path);
+        }
+      }
+    },
+    onCreateMissing: async (targetId) => {
+      await createSceneById(targetId, targetId, appState.activeBranch || 'Старт');
+    }
+  });
+}
+
+function renderSearchResults() {
+  const q = appState.searchQuery.trim().toLowerCase();
+  if (!q) {
+    elWorkspace.innerHTML = `<div class="empty-state"><p>Введите слово, имя персонажа или ID сцены.</p></div>`;
+    return;
+  }
+  const matches = store.getFilesList().filter((f) => {
+    return f.path.toLowerCase().includes(q) || f.content.toLowerCase().includes(q);
+  });
+  if (matches.length === 0) {
+    elWorkspace.innerHTML = `<div class="empty-state"><p>Ничего не найдено по запросу «${escapeHtml(appState.searchQuery)}».</p></div>`;
+    return;
+  }
+
+  const rows = matches.map((f) => {
+    const { meta, body } = parseDocument(f.content, f.path);
+    const title = meta.title || meta.name || f.path.split('/').pop();
+    const idx = body.toLowerCase().indexOf(q);
+    const snippet = idx >= 0
+      ? body.slice(Math.max(0, idx - 32), idx + 84).replace(/\n/g, ' ')
+      : body.slice(0, 90).replace(/\n/g, ' ');
+    return `
+      <button type="button" class="list-row" data-open-file="${escapeHtml(f.path)}">
+        <div class="row-main">
+          <div class="row-title">${escapeHtml(title)}</div>
+          <div class="row-sub">${escapeHtml(snippet)}</div>
+        </div>
+        <div class="row-meta">${escapeHtml(f.path.split('/').slice(-2).join('/'))}</div>
+      </button>
+    `;
+  }).join('');
+
+  elWorkspace.innerHTML = `<div class="list-container">${rows}</div>`;
+  elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
+  });
+}
+
+function renderScenesList() {
+  const graph = buildSceneGraph(store.getFilesList());
+  const groups = ['ALL', ...Array.from(new Set(graph.nodes.map((n) => n.group)))];
+  if (!groups.includes(appState.listFilter)) appState.listFilter = 'ALL';
+
+  const filtered = appState.listFilter === 'ALL'
+    ? graph.nodes
+    : graph.nodes.filter((n) => n.group === appState.listFilter);
+
+  const grouped = new Map();
+  for (const n of filtered) {
+    if (!grouped.has(n.group)) grouped.set(n.group, []);
+    grouped.get(n.group).push(n);
+  }
+
+  const totalWords = graph.nodes.reduce((sum, n) => sum + n.words, 0);
+  const brokenCount = graph.missingNodes.length;
+
+  const filterBar = groups.length > 2 ? `
+    <div class="filter-strip" role="tablist" aria-label="Фильтр веток">
+      ${groups.map((g) => `
+        <button type="button" class="filter-item ${appState.listFilter === g ? 'is-active' : ''}" data-filter-group="${escapeHtml(g)}">
+          ${g === 'ALL' ? 'Все' : escapeHtml(g)}
+        </button>
+      `).join('')}
+    </div>
+  ` : '';
+
+  const sectionsHtml = Array.from(grouped.entries()).map(([groupName, nodes]) => {
+    const startNode = nodes.find((n) => n.entry) || nodes[0];
+    return `
+    <section class="list-section">
+      <div class="list-section-head branch-head">
+        <button type="button" class="branch-open-btn" data-open-branch="${escapeHtml(groupName)}">
+          ${icon('layout', 15)}
+          <h2>${escapeHtml(groupName)}</h2>
+          <span class="branch-count">${nodes.length}</span>
+        </button>
+        <div class="branch-head-actions">
+          <button type="button" class="btn btn-sm" data-open-branch="${escapeHtml(groupName)}">Доска</button>
+          <button type="button" class="icon-btn bc-mini-btn" data-play-group="${escapeHtml(startNode.id)}" title="Запустить ветку" aria-label="Запустить ветку">
+            ${icon('play', 16)}
+          </button>
+        </div>
+      </div>
+      <div class="list-rows">
+        ${nodes.map((n) => {
+          const flags = [];
+          if (n.entry) flags.push('Старт');
+          if (n.ending) flags.push('Финал');
+          if (n.isDeadEnd) flags.push('Тупик');
+          if (n.brokenLinks.length) flags.push(`Нет ссылки: ${n.brokenLinks.length}`);
+          if (n.conflict) flags.push('Конфликт');
+          else if (n.dirty) flags.push('Локальная правка');
+          const subText = [n.id, n.author || '', STATUS_LABELS[n.status] || n.status, `${n.words} сл.`, ...flags].filter(Boolean).join(' · ');
+          return `
+            <button type="button" class="list-row ${n.conflict ? 'is-conflict' : ''}" data-open-file="${escapeHtml(n.path)}">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(n.title)}</div>
+                <div class="row-sub ${n.brokenLinks.length || n.conflict ? 'has-warning' : ''}">${escapeHtml(subText)}</div>
+              </div>
+              <div class="row-meta">${n.links.length ? `→ ${n.links.length}` : ''}</div>
+            </button>
+          `;
+        }).join('')}
+      </div>
+    </section>
+  `;
+  }).join('');
+
+  elWorkspace.innerHTML = `
+    <div class="list-container">
+      <div class="workspace-summary">
+        <span>${graph.nodes.length} сцен · ${totalWords} слов${brokenCount ? ` · <strong class="text-danger">не хватает сцен: ${brokenCount}</strong>` : ''}</span>
+        <div class="summary-actions">
+          <button type="button" class="btn btn-sm" data-new-branch>${icon('fork', 15)}<span>Ветка</span></button>
+          <button type="button" class="btn btn-primary btn-sm" data-new-item="scene">
+            ${icon('plus', 16)}<span>Сцена</span>
+          </button>
+        </div>
+      </div>
+      ${filterBar}
+      ${sectionsHtml || '<div class="empty-state"><p>Пока нет сцен. Нажмите «+ Ветка» или «+ Сцена», чтобы начать.</p></div>'}
+    </div>
+  `;
+
+  elWorkspace.querySelectorAll('[data-open-branch]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.activeBranch = btn.getAttribute('data-open-branch');
+      appState.branchViewMode = 'squares';
+      appState.focusCardId = null;
+      render();
+    });
+  });
+
+  elWorkspace.querySelectorAll('[data-play-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      launchPlaytest(btn.getAttribute('data-play-group'));
+    });
+  });
+
+  elWorkspace.querySelectorAll('[data-filter-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.listFilter = btn.getAttribute('data-filter-group');
+      renderScenesList();
+    });
+  });
+
+  elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
+  });
+
+  elWorkspace.querySelector('[data-new-branch]')?.addEventListener('click', () => openNewBranchModal());
+  elWorkspace.querySelector('[data-new-item="scene"]')?.addEventListener('click', () => openNewItemModal('scene'));
+}
+
+function renderBranchView() {
+  destroyBoard();
+  const branchName = appState.activeBranch;
+  const graph = buildSceneGraph(store.getFilesList());
+
+  elWorkspace.innerHTML = `
+    <div class="branch-shell">
+      <div class="branch-subbar">
+        <div class="segmented" role="tablist" aria-label="Вид ветки">
+          <button type="button" class="seg-btn ${appState.branchViewMode === 'squares' ? 'is-active' : ''}" data-branch-mode="squares" role="tab">
+            ${icon('layout', 15)}<span>Квадраты</span>
+          </button>
+          <button type="button" class="seg-btn ${appState.branchViewMode === 'schema' ? 'is-active' : ''}" data-branch-mode="schema" role="tab">
+            ${icon('map', 15)}<span>Схема</span>
+          </button>
+        </div>
+        <div class="branch-subbar-actions">
+          <button type="button" class="btn btn-sm" data-branch-new-scene>${icon('plus', 15)}<span>Сцена</span></button>
+        </div>
+      </div>
+      <div id="branch-content" class="branch-content"></div>
+    </div>
+  `;
+
+  elWorkspace.querySelectorAll('[data-branch-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.branchViewMode = btn.getAttribute('data-branch-mode');
+      renderBranchView();
+    });
+  });
+
+  elWorkspace.querySelector('[data-branch-new-scene]')?.addEventListener('click', () => {
+    openNewItemModal('scene', branchName === 'ALL' ? 'Старт' : branchName);
+  });
+
+  const contentEl = elWorkspace.querySelector('#branch-content');
+
+  if (appState.branchViewMode === 'schema') {
+    contentEl.innerHTML = `
+      <div class="branch-schema-wrap">
+        <div id="graph-stage" class="graph-stage"></div>
+        <div id="node-peek" class="node-peek" hidden></div>
+      </div>
+    `;
+    const stage = contentEl.querySelector('#graph-stage');
+    const peek = contentEl.querySelector('#node-peek');
+    const updatePeek = (id, missing) => {
+      if (!id) { peek.hidden = true; return; }
+      if (missing) {
+        peek.innerHTML = `
+          <div class="peek-main"><strong>${escapeHtml(id)}</strong><span>Сцена ещё не создана</span></div>
+          <button type="button" class="btn btn-primary btn-sm" data-create-m="${escapeHtml(id)}">Создать</button>
+        `;
+        peek.hidden = false;
+        peek.querySelector('[data-create-m]')?.addEventListener('click', () => createSceneById(id, id, branchName));
+        return;
+      }
+      const n = graph.nodes.find((x) => x.id === id);
+      if (!n) { peek.hidden = true; return; }
+      peek.innerHTML = `
+        <div class="peek-main"><strong>${escapeHtml(n.title)}</strong><span>${escapeHtml([n.id, `${n.words} сл.`].join(' · '))}</span></div>
+        <div class="summary-actions">
+          <button type="button" class="btn btn-sm" data-peek-play="${escapeHtml(n.id)}">${icon('play', 14)}</button>
+          <button type="button" class="btn btn-primary btn-sm" data-peek-focus="${escapeHtml(n.id)}">К квадрату</button>
+        </div>
+      `;
+      peek.hidden = false;
+      peek.querySelector('[data-peek-play]')?.addEventListener('click', () => launchPlaytest(n.id));
+      peek.querySelector('[data-peek-focus]')?.addEventListener('click', () => {
+        appState.focusCardId = n.id;
+        appState.branchViewMode = 'squares';
+        renderBranchView();
+      });
+    };
+
+    graphInstance = new GraphView(stage, {
+      onSelectNode: (id, missing) => {
+        appState.selectedNodeId = id;
+        appState.selectedNodeMissing = missing;
+        graphInstance._keepTransform = true;
+        graphInstance.render(graph, branchName);
+        updatePeek(id, missing);
+      }
+    });
+    graphInstance.render(graph, branchName);
+    return;
+  }
+
+  boardHandle = renderBranchBoard(contentEl, branchName, graph, (p) => store.getFile(p), {
+    focusCardId: appState.focusCardId,
+    activeProfile: store.settings.activeProfile,
+    onSaveCard: async (path, nextRaw) => {
+      await store.saveLocalEdit(path, nextRaw);
+      renderTopbar();
+      scheduleAutoPush();
+    },
+    onPlayFrom: (id) => launchPlaytest(id),
+    onOpenFull: (path) => {
+      destroyBoard();
+      openFile(path);
+    },
+    onAddChoice: (sceneId, scenePath, getCurrentBody) => {
+      openAddChoiceModal(sceneId, scenePath, branchName, getCurrentBody);
+    },
+    onCreateFork: (sceneId, scenePath, getCurrentBody) => {
+      openCreateForkModal(sceneId, scenePath, branchName, getCurrentBody);
+    },
+    onInsertDialogue: (textarea, afterInsert) => {
+      openCharacterPickerModal((speaker) => {
+        insertAtCursor(textarea, `\n\n**${speaker.toUpperCase()}:** `);
+        afterInsert?.();
+      });
+    },
+    onCreateMissing: async (targetId, grp) => {
+      await createSceneById(targetId, targetId, grp === 'ALL' ? 'Старт' : grp, false);
+      appState.focusCardId = targetId;
+      renderBranchView();
+    },
+    onJumpExternal: (targetId) => {
+      const targetNode = graph.nodes.find((x) => x.id === targetId);
+      if (targetNode) {
+        appState.activeBranch = targetNode.group;
+        appState.focusCardId = targetId;
+        render();
+      }
+    },
+    onNewScene: (grp) => openNewItemModal('scene', grp === 'ALL' ? 'Старт' : grp)
+  });
+  appState.focusCardId = null;
+}
+
+function renderCharactersList() {
+  const files = store.getFilesList().filter((f) => getCategory(f.path) === 'character');
+  const rows = files.map((f) => {
+    const { meta, body } = parseDocument(f.content, f.path);
+    const name = meta.name || meta.title || f.path.split('/').pop().replace(/\.md$/i, '');
+    const sub = [meta.role || 'Персонаж', STATUS_LABELS[meta.status] || meta.status || ''].filter(Boolean).join(' · ');
+    return `
+      <button type="button" class="list-row ${f.conflict ? 'is-conflict' : ''}" data-open-file="${escapeHtml(f.path)}">
+        <div class="row-avatar">${escapeHtml(String(name).slice(0, 1).toUpperCase())}</div>
+        <div class="row-main">
+          <div class="row-title">${escapeHtml(name)}</div>
+          <div class="row-sub">${escapeHtml(sub)}</div>
+        </div>
+        <div class="row-meta">${f.dirty ? 'правка' : `${countWords(body)} сл.`}</div>
+      </button>
+    `;
+  }).join('');
+
+  elWorkspace.innerHTML = `
+    <div class="list-container">
+      <div class="workspace-summary">
+        <span>${files.length} персонажей</span>
+        <button type="button" class="btn btn-primary btn-sm" data-new-item="character">
+          ${icon('plus', 16)}<span>Персонаж</span>
+        </button>
+      </div>
+      <div class="list-rows">
+        ${rows || '<div class="empty-state"><p>Добавьте карточки персонажей с их ролью и манерой речи.</p></div>'}
+      </div>
+    </div>
+  `;
+
+  elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
+  });
+  elWorkspace.querySelector('[data-new-item="character"]')?.addEventListener('click', () => openNewItemModal('character'));
+}
+
+function renderDocsList() {
+  const files = store.getFilesList().filter((f) => getCategory(f.path) === 'doc');
+  const grouped = new Map();
+  for (const f of files) {
+    const { meta } = parseDocument(f.content, f.path);
+    const group = getDocGroup(f.path, meta);
+    if (!grouped.has(group)) grouped.set(group, []);
+    grouped.get(group).push({ file: f, meta });
+  }
+
+  const sectionsHtml = Array.from(grouped.entries()).map(([group, items]) => `
+    <section class="list-section">
+      <div class="list-section-head">
+        <h2>${escapeHtml(group)}</h2>
+        <span>${items.length}</span>
+      </div>
+      <div class="list-rows">
+        ${items.map(({ file, meta }) => `
+          <button type="button" class="list-row ${file.conflict ? 'is-conflict' : ''}" data-open-file="${escapeHtml(file.path)}">
+            <div class="row-main">
+              <div class="row-title">${escapeHtml(meta.title || file.path.split('/').pop())}</div>
+              <div class="row-sub">${escapeHtml(file.path)}</div>
+            </div>
+            <div class="row-meta">${file.dirty ? 'правка' : `${countWords(file.content)} сл.`}</div>
+          </button>
+        `).join('')}
+      </div>
+    </section>
+  `).join('');
+
+  elWorkspace.innerHTML = `
+    <div class="list-container">
+      <div class="workspace-summary">
+        <span>${files.length} документов</span>
+        <div class="summary-actions">
+          <button type="button" class="btn btn-sm" data-open-ai-export>${icon('sparkles', 15)}<span>Для ИИ</span></button>
+          <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
+        </div>
+      </div>
+      ${sectionsHtml || '<div class="empty-state"><p>Создайте файл концепта, лора или списка арта.</p></div>'}
+    </div>
+  `;
+
+  elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
+  });
+  elWorkspace.querySelector('[data-new-item="doc"]')?.addEventListener('click', () => openNewItemModal('doc'));
+  elWorkspace.querySelector('[data-open-ai-export]')?.addEventListener('click', openAiExportModal);
+}
+
+function renderMapView() {
+  const graph = buildSceneGraph(store.getFilesList());
+  const groups = ['ALL', ...Array.from(new Set(graph.nodes.map((n) => n.group)))];
+  if (!groups.includes(appState.mapFilter)) appState.mapFilter = 'ALL';
+
+  elWorkspace.innerHTML = `
+    <div class="map-shell">
+      <div class="map-toolbar">
+        <div class="filter-strip">
+          ${groups.map((g) => `
+            <button type="button" class="filter-item ${appState.mapFilter === g ? 'is-active' : ''}" data-map-group="${escapeHtml(g)}">
+              ${g === 'ALL' ? 'Все ветки' : escapeHtml(g)}
+            </button>
+          `).join('')}
+        </div>
+        <div class="map-zoom-controls">
+          <button type="button" class="icon-btn" data-zoom="out" aria-label="Отдалить">${icon('zoomOut', 18)}</button>
+          <button type="button" class="icon-btn" data-zoom="fit" aria-label="Поместить всё">${icon('fit', 18)}</button>
+          <button type="button" class="icon-btn" data-zoom="in" aria-label="Приблизить">${icon('zoomIn', 18)}</button>
+        </div>
+      </div>
+      <div id="graph-stage" class="graph-stage"></div>
+      <div class="map-legend">
+        <span><i class="leg-dot is-entry"></i>Старт</span>
+        <span><i class="leg-dot is-ending"></i>Финал</span>
+        <span><i class="leg-dot is-deadend"></i>Тупик</span>
+        <span><i class="leg-dot is-missing"></i>Нет сцены</span>
+      </div>
+      <div id="node-peek" class="node-peek" hidden></div>
+    </div>
+  `;
+
+  const stage = document.getElementById('graph-stage');
+  const peek = document.getElementById('node-peek');
+
+  const updatePeek = (id, missing) => {
+    if (!id) {
+      peek.hidden = true;
+      return;
+    }
+    if (missing) {
+      peek.innerHTML = `
+        <div class="peek-main">
+          <strong>${escapeHtml(id)}</strong>
+          <span>На эту сцену есть переход, но файл ещё не создан.</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-create-missing="${escapeHtml(id)}">Создать</button>
+      `;
+      peek.hidden = false;
+      peek.querySelector('[data-create-missing]')?.addEventListener('click', () => {
+        createSceneById(id);
+      });
+      return;
+    }
+    const node = graph.nodes.find((n) => n.id === id);
+    if (!node) {
+      peek.hidden = true;
+      return;
+    }
+    const metaParts = [node.group, STATUS_LABELS[node.status] || node.status, `${node.words} сл.`];
+    if (node.links.length) metaParts.push(`выходов: ${node.links.length}`);
+    if (node.brokenLinks.length) metaParts.push(`битых ссылок: ${node.brokenLinks.length}`);
+    peek.innerHTML = `
+      <div class="peek-main">
+        <strong>${escapeHtml(node.title)}</strong>
+        <span>${escapeHtml(metaParts.join(' · '))}</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" data-open-node="${escapeHtml(node.path)}">Открыть</button>
+    `;
+    peek.hidden = false;
+    peek.querySelector('[data-open-node]')?.addEventListener('click', () => {
+      openFile(node.path);
+    });
+  };
+
+  graphInstance = new GraphView(stage, {
+    onSelectNode: (id, missing) => {
+      appState.selectedNodeId = id;
+      appState.selectedNodeMissing = missing;
+      graphInstance._keepTransform = true;
+      graphInstance.render(graph, appState.mapFilter);
+      updatePeek(id, missing);
+    }
+  });
+  graphInstance.selectedId = appState.selectedNodeId;
+  graphInstance.render(graph, appState.mapFilter);
+  if (appState.selectedNodeId) updatePeek(appState.selectedNodeId, appState.selectedNodeMissing);
+
+  elWorkspace.querySelectorAll('[data-map-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.mapFilter = btn.getAttribute('data-map-group');
+      renderMapView();
+    });
+  });
+
+  elWorkspace.querySelector('[data-zoom="in"]')?.addEventListener('click', () => graphInstance?.zoomBy(1.22));
+  elWorkspace.querySelector('[data-zoom="out"]')?.addEventListener('click', () => graphInstance?.zoomBy(0.82));
+  elWorkspace.querySelector('[data-zoom="fit"]')?.addEventListener('click', () => graphInstance?.fitToScreen());
+}
+
+function renderWorkspace() {
+  if (appState.activeFilePath) {
+    const file = store.getFile(appState.activeFilePath);
+    if (!file) {
+      appState.activeFilePath = null;
+    } else {
+      appState.activeEditorHandle = renderEditorView(elWorkspace, file, {
+        onTitleChange: (nextTitle) => {
+          const t = document.getElementById('topbar-title');
+          if (t) t.textContent = nextTitle;
+        },
+        onChange: (fullContent, onSavedLocally) => {
+          if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
+          pendingSaveTask = async () => {
+            pendingSaveTask = null;
+            await store.saveLocalEdit(file.path, fullContent);
+            onSavedLocally?.();
+            renderTopbar();
+            scheduleAutoPush();
+          };
+          saveDebounceTimer = setTimeout(() => {
+            if (pendingSaveTask) pendingSaveTask();
+          }, 250);
+        },
+        onJumpToScene: (targetId) => {
+          const graph = buildSceneGraph(store.getFilesList());
+          const found = graph.nodes.find((n) => n.id === targetId);
+          if (found) {
+            openFile(found.path);
+          } else {
+            openConfirmModal(
+              `Создать сцену «${targetId}»?`,
+              'Файл с таким ID ещё не существует. Создать новый черновик прямо сейчас?',
+              'Создать',
+              () => createSceneById(targetId)
+            );
+          }
+        },
+        onCopy: async (text) => {
+          try {
+            await navigator.clipboard.writeText(text);
+            showToast('Markdown скопирован');
+          } catch {
+            showToast('Не удалось скопировать', 'error');
+          }
+        },
+        onOpenHistory: (f) => openHistoryModal(f),
+        onDelete: (f) => {
+          openConfirmModal(
+            'Удалить файл?',
+            `Файл ${f.path} будет удалён. Если подключён GitHub, старая версия останется в истории репозитория.`,
+            'Удалить',
+            async () => {
+              await store.markDeleted(f.path);
+              appState.activeFilePath = null;
+              appState.activeEditorHandle = null;
+              render();
+              showToast('Файл удалён');
+              scheduleAutoPush();
+            },
+            true
+          );
+        },
+        onResolveConflict: (f) => openConflictModal(f),
+        onPlayScene: (sceneId) => launchPlaytest(sceneId),
+        onPickCharacter: (onPick) => openCharacterPickerModal(onPick),
+        onPickSceneTarget: (onPick) => openScenePickerModal(onPick)
+      });
+      return;
+    }
+  }
+
+  if (appState.activeBranch) {
+    renderBranchView();
+    return;
+  }
+
+  if (appState.searchOpen) {
+    renderSearchResults();
+    return;
+  }
+
+  if (appState.tab === 'scenes') renderScenesList();
+  else if (appState.tab === 'map') renderMapView();
+  else if (appState.tab === 'characters') renderCharactersList();
+  else renderDocsList();
+}
+
+function render() {
+  if (!store.settings.activeProfile) {
+    renderProfileGate();
+    return;
+  }
+  const existingGate = document.getElementById('profile-gate');
+  if (existingGate) existingGate.remove();
+  renderNav();
+  renderTopbar();
+  renderWorkspace();
+}
+
+function renderProfileGate(selectedId = null, mode = 'pick', errorText = '') {
+  let gate = document.getElementById('profile-gate');
+  if (!gate) {
+    gate = document.createElement('div');
+    gate.id = 'profile-gate';
+    gate.className = 'profile-gate';
+    document.body.appendChild(gate);
+  }
+
+  if (!selectedId || mode === 'pick') {
+    gate.innerHTML = `
+      <div class="pg-card">
+        <div class="pg-brand">
+          <div class="brand-mark">${icon('map', 18)}</div>
+          <span>VN Studio</span>
+        </div>
+        <h1>Выберите профиль</h1>
+        <p class="pg-sub">Записи и коммиты будут отмечаться выбранным автором.</p>
+        <div class="pg-profiles">
+          ${PROFILES.map((p) => {
+            const hasPw = store.hasProfilePassword(p.id);
+            return `
+              <button type="button" class="pg-profile-btn is-${p.color}" data-pick-profile="${p.id}">
+                <span class="pg-avatar">${p.initial}</span>
+                <span class="pg-name">${p.label}</span>
+                <span class="pg-hint">${hasPw ? 'Вход по паролю' : 'Задать пароль'}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+        <p class="pg-note">Пароль хранится локально на устройстве (хеш SHA-256). Для защиты файлов в облаке используйте приватный репозиторий GitHub.</p>
+        ${store.settings.activeProfile ? `<button type="button" class="btn" data-pg-cancel>Вернуться в ${escapeHtml(store.settings.activeProfile)}</button>` : ''}
+      </div>
+    `;
+    gate.querySelector('[data-pg-cancel]')?.addEventListener('click', () => {
+      gate.remove();
+    });
+    gate.querySelectorAll('[data-pick-profile]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-pick-profile');
+        const nextMode = store.hasProfilePassword(id) ? 'login' : 'setup';
+        renderProfileGate(id, nextMode, '');
+      });
+    });
+    return;
+  }
+
+  const profile = PROFILES.find((p) => p.id === selectedId);
+  const isSetup = mode === 'setup';
+
+  gate.innerHTML = `
+    <div class="pg-card">
+      <div class="pg-top">
+        <button type="button" class="icon-btn" data-pg-back aria-label="Назад">${icon('back', 20)}</button>
+        <span class="pg-avatar is-sm is-${profile.color}">${profile.initial}</span>
+        <strong>${profile.label}</strong>
+      </div>
+      <h1>${isSetup ? 'Задайте пароль' : 'Введите пароль'}</h1>
+      <p class="pg-sub">${isSetup ? `Создайте пароль для входа в профиль ${profile.label} на этом устройстве.` : `Подтвердите вход в профиль ${profile.label}.`}</p>
+      <form class="form-stack" id="pg-form">
+        <label class="field">
+          <span>Пароль</span>
+          <input type="password" name="password" minlength="3" required autofocus autocomplete="${isSetup ? 'new-password' : 'current-password'}" placeholder="${isSetup ? 'Минимум 3 символа' : 'Пароль'}">
+        </label>
+        ${isSetup ? `
+          <label class="field">
+            <span>Повторите пароль</span>
+            <input type="password" name="confirm" minlength="3" required autocomplete="new-password" placeholder="Ещё раз">
+          </label>
+        ` : ''}
+        ${errorText ? `<div class="pg-error">${escapeHtml(errorText)}</div>` : ''}
+        <button type="submit" class="btn btn-primary pg-submit">${isSetup ? 'Сохранить и войти' : 'Войти'}</button>
+      </form>
+    </div>
+  `;
+
+  gate.querySelector('[data-pg-back]').addEventListener('click', () => renderProfileGate(null, 'pick'));
+  gate.querySelector('#pg-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const pw = String(fd.get('password') || '');
+    if (isSetup) {
+      const confirm = String(fd.get('confirm') || '');
+      if (pw.length < 3) {
+        renderProfileGate(selectedId, 'setup', 'Минимум 3 символа.');
+        return;
+      }
+      if (pw !== confirm) {
+        renderProfileGate(selectedId, 'setup', 'Пароли не совпадают.');
+        return;
+      }
+      await store.setProfilePassword(selectedId, pw);
+      await store.selectProfile(selectedId);
+      gate.remove();
+      render();
+      showToast(`Профиль ${selectedId} создан и активен`);
+    } else {
+      const ok = await store.verifyProfilePassword(selectedId, pw);
+      if (!ok) {
+        renderProfileGate(selectedId, 'login', 'Неверный пароль.');
+        return;
+      }
+      await store.selectProfile(selectedId);
+      gate.remove();
+      render();
+      showToast(`Вы вошли как ${selectedId}`);
+    }
+  });
+}
+
+function openProfileSwitcherModal() {
+  const current = store.settings.activeProfile;
+  openModal(
+    'Профиль',
+    `
+      <div class="picker-list">
+        ${PROFILES.map((p) => {
+          const isCur = p.id === current;
+          return `
+            <button type="button" class="picker-row" data-switch-profile="${p.id}">
+              <span class="profile-row-left">
+                <span class="pg-avatar is-sm is-${p.color}">${p.initial}</span>
+                <strong>${p.label}</strong>
+              </span>
+              <span class="picker-id">${isCur ? 'активен' : (store.hasProfilePassword(p.id) ? 'вход по паролю' : 'задать пароль')}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      <div class="settings-btn-row">
+        <button type="button" class="btn" id="change-pw-btn">Сменить пароль (${escapeHtml(current)})</button>
+        <button type="button" class="btn" id="lock-profile-btn">Заблокировать</button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelectorAll('[data-switch-profile]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.getAttribute('data-switch-profile');
+          closeModal();
+          if (target === current) return;
+          const mode = store.hasProfilePassword(target) ? 'login' : 'setup';
+          renderProfileGate(target, mode, '');
+        });
+      });
+      sheet.querySelector('#lock-profile-btn').addEventListener('click', async () => {
+        closeModal();
+        destroyBoard();
+        await store.lockProfile();
+        renderProfileGate(null, 'pick');
+      });
+      sheet.querySelector('#change-pw-btn').addEventListener('click', () => {
+        closeModal();
+        openChangePasswordModal(current);
+      });
+    }
+  );
+}
+
+function openChangePasswordModal(profileId) {
+  openModal(
+    `Смена пароля (${profileId})`,
+    `
+      <form class="form-stack" id="change-pw-form">
+        <label class="field">
+          <span>Текущий пароль</span>
+          <input type="password" name="oldPw" required autocomplete="current-password">
+        </label>
+        <label class="field">
+          <span>Новый пароль</span>
+          <input type="password" name="newPw" minlength="3" required autocomplete="new-password">
+        </label>
+        <label class="field">
+          <span>Повторите новый пароль</span>
+          <input type="password" name="confirmPw" minlength="3" required autocomplete="new-password">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Отмена</button>
+          <button type="submit" class="btn btn-primary">Обновить</button>
+        </div>
+      </form>
+    `,
+    (sheet) => {
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      sheet.querySelector('#change-pw-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const oldPw = String(fd.get('oldPw') || '');
+        const newPw = String(fd.get('newPw') || '');
+        const confirmPw = String(fd.get('confirmPw') || '');
+        const ok = await store.verifyProfilePassword(profileId, oldPw);
+        if (!ok) {
+          showToast('Неверный текущий пароль', 'error');
+          return;
+        }
+        if (newPw.length < 3 || newPw !== confirmPw) {
+          showToast('Новые пароли не совпадают или короче 3 символов', 'error');
+          return;
+        }
+        await store.setProfilePassword(profileId, newPw);
+        closeModal();
+        showToast('Пароль обновлён');
+      });
+    }
+  );
+}
+
+function openFile(path) {
+  appState.activeFilePath = path;
+  appState.searchOpen = false;
+  render();
+}
+
+async function createSceneById(id, titleOverride, groupOverride = 'Старт', openInEditor = true) {
+  const safeId = slugifyId(id);
+  const group = (groupOverride || 'Старт').trim();
+  const folder = slugifyId(group) || 'scenes';
+  const existingNode = buildSceneGraph(store.getFilesList()).nodes.find((n) => n.id === safeId);
+  if (existingNode) {
+    if (openInEditor) openFile(existingNode.path);
+    return existingNode.path;
+  }
+  const path = `03_Script/${folder}/${safeId}.md`;
+  const content = serializeDocument(
+    {
+      id: safeId,
+      title: titleOverride || safeId,
+      group,
+      status: 'draft',
+      author: store.settings.authorName || '',
+      ending: false
+    },
+    '[Фон: ]\n\n'
+  );
+  await store.saveLocalEdit(path, content);
+  if (openInEditor) openFile(path);
+  scheduleAutoPush();
+  return path;
+}
+
+function scheduleAutoPush() {
+  if (!store.isGitHubConfigured() || !store.settings.autoSync || !navigator.onLine) return;
+  if (pushTimer) clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => {
+    triggerSync(false);
+  }, 3000);
+}
+
+async function triggerSync(manual = false) {
+  if (appState.syncState === 'syncing') return;
+  if (!store.isGitHubConfigured()) {
+    if (manual) openSettingsModal();
+    return;
+  }
+  if (!navigator.onLine) {
+    if (manual) showToast('Нет интернета. Правки сохранены на устройстве.');
+    renderTopbar();
+    return;
+  }
+
+  appState.syncState = 'syncing';
+  appState.syncError = '';
+  renderTopbar();
+
+  try {
+    const res = await syncWithGitHub(store);
+    appState.syncState = res.status === 'conflict' ? 'idle' : 'idle';
+    if (manual) {
+      if (res.conflicts > 0) showToast(`Обнаружены конфликты: ${res.conflicts}`, 'error');
+      else if (res.pushed || res.pulled) showToast(`Готово: отправлено ${res.pushed}, получено ${res.pulled}`);
+      else showToast('Всё уже актуально');
+    }
+    if (appState.activeEditorHandle) {
+      const f = store.getFile(appState.activeFilePath);
+      if (f && !f.dirty) appState.activeEditorHandle.updateSaveLabel('Сохранено в GitHub');
+    }
+    renderTopbar();
+    if (!appState.activeFilePath) renderWorkspace();
+  } catch (err) {
+    appState.syncState = 'error';
+    appState.syncError = err.message || 'Ошибка синхронизации';
+    if (manual) showToast(appState.syncError, 'error');
+    renderTopbar();
+  }
+}
+
+// ---------- Modals ----------
+
+function closeModal() {
+  elModalRoot.hidden = true;
+  elModalRoot.innerHTML = '';
+}
+
+function openModal(title, bodyHtml, onMount, wide = false) {
+  elModalRoot.innerHTML = `
+    <div class="modal-backdrop" data-close-modal>
+      <div class="modal-sheet ${wide ? 'is-wide' : ''}" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <div class="modal-header">
+          <h2>${escapeHtml(title)}</h2>
+          <button type="button" class="icon-btn" data-close-modal aria-label="Закрыть">${icon('close', 20)}</button>
+        </div>
+        <div class="modal-body">${bodyHtml}</div>
+      </div>
+    </div>
+  `;
+  elModalRoot.hidden = false;
+  elModalRoot.querySelectorAll('[data-close-modal]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      if (e.target === el || el.tagName === 'BUTTON') closeModal();
+    });
+  });
+  onMount?.(elModalRoot.querySelector('.modal-sheet'));
+}
+
+function openConfirmModal(title, message, confirmLabel, onConfirm, isDanger = false) {
+  openModal(
+    title,
+    `
+      <p class="modal-text">${escapeHtml(message)}</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-cancel>Отмена</button>
+        <button type="button" class="btn ${isDanger ? 'btn-danger' : 'btn-primary'}" data-confirm>${escapeHtml(confirmLabel)}</button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      sheet.querySelector('[data-confirm]').addEventListener('click', async () => {
+        closeModal();
+        await onConfirm();
+      });
+    }
+  );
+}
+
+function openCharacterPickerModal(onPick) {
+  const chars = getAllCharacters();
+  openModal(
+    'Кто говорит?',
+    `
+      ${chars.length ? `
+        <div class="picker-list">
+          ${chars.map((c) => `<button type="button" class="picker-row" data-pick="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')}
+        </div>
+      ` : '<p class="modal-text">Персонажей пока нет. Введите имя прямо ниже или добавьте карточки в разделе «Персонажи».</p>'}
+      <div class="picker-custom">
+        <input type="text" placeholder="Имя говорящего..." id="custom-speaker" autofocus>
+        <button type="button" class="btn btn-primary btn-sm" id="add-custom-speaker">Вставить</button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelectorAll('[data-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          closeModal();
+          onPick(btn.getAttribute('data-pick'));
+        });
+      });
+      const input = sheet.querySelector('#custom-speaker');
+      const submit = () => {
+        const val = input.value.trim();
+        if (!val) return;
+        closeModal();
+        onPick(val);
+      };
+      sheet.querySelector('#add-custom-speaker').addEventListener('click', submit);
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      });
+    }
+  );
+}
+
+function openNewBranchModal() {
+  openModal(
+    'Новая ветка',
+    `
+      <form class="form-stack" id="new-branch-form">
+        <label class="field">
+          <span>Название ветки / главы</span>
+          <input type="text" name="branch" placeholder="Например: Глава 1" required autofocus autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Первая сцена</span>
+          <input type="text" name="title" placeholder="Название стартовой сцены" required autocomplete="off">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Отмена</button>
+          <button type="submit" class="btn btn-primary">Создать и открыть доску</button>
+        </div>
+      </form>
+    `,
+    (sheet) => {
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      sheet.querySelector('#new-branch-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const branch = String(fd.get('branch') || '').trim();
+        const title = String(fd.get('title') || '').trim();
+        if (!branch || !title) return;
+        const id = uniqueSceneId(title);
+        await createSceneById(id, title, branch, false);
+        closeModal();
+        appState.activeBranch = branch;
+        appState.branchViewMode = 'squares';
+        appState.focusCardId = id;
+        render();
+      });
+    }
+  );
+}
+
+function uniqueSceneId(base) {
+  const existing = new Set(buildSceneGraph(store.getFilesList()).nodes.map((n) => n.id));
+  const slug = slugifyId(base) || 'scene';
+  if (!existing.has(slug)) return slug;
+  let i = 2;
+  while (existing.has(`${slug}_${i}`)) i++;
+  return `${slug}_${i}`;
+}
+
+function appendChoiceLineToScene(body, choiceText, targetId, note = '') {
+  const trimmed = String(body || '').trimEnd();
+  const hasChoiceHeading = /\*\*ВЫБОР:\*\*/i.test(trimmed);
+  const noteSuffix = note ? ` (${note})` : '';
+  const choiceLine = `- ${choiceText} -> ${targetId}${noteSuffix}`;
+  if (hasChoiceHeading) return `${trimmed}\n${choiceLine}\n`;
+  return `${trimmed}${trimmed ? '\n\n' : ''}**ВЫБОР:**\n${choiceLine}\n`;
+}
+
+function openAddChoiceModal(sceneId, scenePath, branchName, getCurrentBody) {
+  const graph = buildSceneGraph(store.getFilesList());
+  const targetOptions = graph.nodes
+    .filter((n) => n.id !== sceneId)
+    .map((n) => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.title)} (${escapeHtml(n.id)})</option>`)
+    .join('');
+
+  openModal(
+    'Добавить выбор в диалоге',
+    `
+      <form class="form-stack" id="add-choice-form">
+        <label class="field">
+          <span>Текст варианта выбора</span>
+          <input type="text" name="text" placeholder="Что может ответить игрок" required autofocus autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Куда ведёт</span>
+          <select name="targetMode">
+            <option value="__new__">Создать новый квадрат (новую сцену)</option>
+            ${targetOptions}
+          </select>
+        </label>
+        <label class="field" id="new-scene-name-wrap">
+          <span>Название нового квадрата</span>
+          <input type="text" name="newTitle" placeholder="Оставьте пустым = как текст выбора" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Условие / эффект (необязательно)</span>
+          <input type="text" name="note" placeholder="например: trust +1" autocomplete="off">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Отмена</button>
+          <button type="submit" class="btn btn-primary">Добавить выбор</button>
+        </div>
+      </form>
+    `,
+    (sheet) => {
+      const form = sheet.querySelector('#add-choice-form');
+      const select = form.querySelector('[name="targetMode"]');
+      const wrap = form.querySelector('#new-scene-name-wrap');
+      select.addEventListener('change', () => {
+        wrap.hidden = select.value !== '__new__';
+      });
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(form);
+        const text = String(fd.get('text') || '').trim();
+        const mode = String(fd.get('targetMode'));
+        const newTitle = String(fd.get('newTitle') || '').trim() || text;
+        const note = String(fd.get('note') || '').trim();
+        if (!text) return;
+
+        let targetId = mode;
+        const grp = branchName === 'ALL' ? (parseDocument(store.getFile(scenePath)?.content || '', scenePath).meta.group || 'Старт') : branchName;
+        if (mode === '__new__') {
+          targetId = uniqueSceneId(newTitle);
+          await createSceneById(targetId, newTitle, grp, false);
+        }
+
+        const file = store.getFile(scenePath);
+        if (file) {
+          const parsed = parseDocument(file.content, scenePath);
+          const curBody = getCurrentBody ? getCurrentBody() : parsed.body;
+          const nextBody = appendChoiceLineToScene(curBody, text, targetId, note);
+          await store.saveLocalEdit(scenePath, serializeDocument(parsed.meta, nextBody));
+          scheduleAutoPush();
+        }
+        closeModal();
+        appState.focusCardId = mode === '__new__' ? targetId : sceneId;
+        renderBranchView();
+      });
+    }
+  );
+}
+
+function openCreateForkModal(sceneId, scenePath, branchName, getCurrentBody) {
+  openModal(
+    'Создать развилку',
+    `
+      <form class="form-stack" id="create-fork-form">
+        <p class="modal-text">Создаст новые связанные квадраты-сцены и сразу добавит переходы из текущего квадрата.</p>
+        <label class="field">
+          <span>Вариант 1</span>
+          <input type="text" name="opt1" placeholder="Например: Пойти направо" required autofocus autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Вариант 2</span>
+          <input type="text" name="opt2" placeholder="Например: Пойти налево" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Вариант 3 (необязательно)</span>
+          <input type="text" name="opt3" placeholder="Оставьте пустым, если нужно 2" autocomplete="off">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Отмена</button>
+          <button type="submit" class="btn btn-primary">Создать квадраты</button>
+        </div>
+      </form>
+    `,
+    (sheet) => {
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      sheet.querySelector('#create-fork-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const options = ['opt1', 'opt2', 'opt3']
+          .map((k) => String(fd.get(k) || '').trim())
+          .filter(Boolean);
+        if (!options.length) return;
+
+        const file = store.getFile(scenePath);
+        if (!file) return;
+        const parsed = parseDocument(file.content, scenePath);
+        const grp = branchName === 'ALL' ? (parsed.meta.group || 'Старт') : branchName;
+        let nextBody = getCurrentBody ? getCurrentBody() : parsed.body;
+        let firstNewId = null;
+
+        for (const opt of options) {
+          const newId = uniqueSceneId(opt);
+          if (!firstNewId) firstNewId = newId;
+          await createSceneById(newId, opt, grp, false);
+          if (options.length === 1) {
+            const trimmed = String(nextBody || '').trimEnd();
+            nextBody = `${trimmed}${trimmed ? '\n\n' : ''}-> ${newId}\n`;
+          } else {
+            nextBody = appendChoiceLineToScene(nextBody, opt, newId);
+          }
+        }
+
+        await store.saveLocalEdit(scenePath, serializeDocument(parsed.meta, nextBody));
+        scheduleAutoPush();
+        closeModal();
+        appState.focusCardId = firstNewId || sceneId;
+        renderBranchView();
+        showToast(options.length === 1 ? 'Создана следующая сцена' : `Создана развилка на ${options.length} квадрата`);
+      });
+    }
+  );
+}
+
+function openScenePickerModal(onPick) {
+  const graph = buildSceneGraph(store.getFilesList());
+  openModal(
+    'Куда ведёт переход?',
+    `
+      <div class="picker-list">
+        ${graph.nodes.map((n) => `
+          <button type="button" class="picker-row" data-pick="${escapeHtml(n.id)}">
+            <span>${escapeHtml(n.title)}</span>
+            <span class="picker-id">${escapeHtml(n.id)}</span>
+          </button>
+        `).join('')}
+      </div>
+      <div class="picker-custom">
+        <input type="text" placeholder="Новый ID (например, s04_roof)" id="custom-target">
+        <button type="button" class="btn btn-primary btn-sm" id="add-custom-target">Вставить</button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelectorAll('[data-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          closeModal();
+          onPick(btn.getAttribute('data-pick'));
+        });
+      });
+      sheet.querySelector('#add-custom-target').addEventListener('click', () => {
+        const raw = sheet.querySelector('#custom-target').value.trim();
+        if (!raw) return;
+        closeModal();
+        onPick(slugifyId(raw));
+      });
+    }
+  );
+}
+
+function openNewItemModal(kind, defaultGroup = 'Старт') {
+  const labels = {
+    scene: { title: 'Новая сцена', nameLabel: 'Название сцены', folder: 'start', folderLabel: 'Ветка / глава' },
+    character: { title: 'Новый персонаж', nameLabel: 'Имя персонажа', folder: 'Персонажи', folderLabel: 'Группа' },
+    doc: { title: 'Новый документ', nameLabel: 'Название', folder: '00_Meta', folderLabel: 'Папка' }
+  }[kind];
+
+  openModal(
+    labels.title,
+    `
+      <form class="form-stack" id="new-item-form">
+        <label class="field">
+          <span>${labels.nameLabel}</span>
+          <input type="text" name="title" required autocomplete="off" autofocus>
+        </label>
+        ${kind === 'scene' ? `
+          <label class="field">
+            <span>ID сцены (латиница, для переходов)</span>
+            <input type="text" name="id" placeholder="например: p03_station" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Ветка / глава</span>
+            <input type="text" name="group" value="${escapeHtml(defaultGroup)}" autocomplete="off">
+          </label>
+        ` : ''}
+        ${kind === 'character' ? `
+          <label class="field">
+            <span>Роль</span>
+            <input type="text" name="role" placeholder="Друг детства, антагонист..." autocomplete="off">
+          </label>
+        ` : ''}
+        ${kind === 'doc' ? `
+          <label class="field">
+            <span>Папка</span>
+            <select name="folder">
+              <option value="00_Meta">00_Meta (концепт, правила)</option>
+              <option value="01_World">01_World (лор, локации)</option>
+              <option value="04_Production">04_Production (арт, звук)</option>
+              <option value="99_Archive">99_Archive (архив)</option>
+            </select>
+          </label>
+        ` : ''}
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Отмена</button>
+          <button type="submit" class="btn btn-primary">Создать</button>
+        </div>
+      </form>
+    `,
+    (sheet) => {
+      const form = sheet.querySelector('#new-item-form');
+      const titleInput = form.querySelector('[name="title"]');
+      const idInput = form.querySelector('[name="id"]');
+      if (idInput) {
+        titleInput.addEventListener('input', () => {
+          if (!idInput.dataset.touched) idInput.value = slugifyId(titleInput.value);
+        });
+        idInput.addEventListener('input', () => {
+          idInput.dataset.touched = '1';
+        });
+      }
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(form);
+        const title = String(fd.get('title') || '').trim();
+        if (!title) return;
+
+        let path;
+        let content;
+        if (kind === 'scene') {
+          const id = slugifyId(String(fd.get('id') || title));
+          const group = String(fd.get('group') || 'Черновики').trim();
+          const folder = slugifyId(group);
+          path = `03_Script/${folder}/${id}.md`;
+          content = serializeDocument(
+            { id, title, group, status: 'draft', author: store.settings.authorName || '', ending: false },
+            '[Фон: ]\n\n*Начало сцены.*\n'
+          );
+        } else if (kind === 'character') {
+          const role = String(fd.get('role') || '').trim();
+          const slug = slugifyId(title);
+          path = `02_Characters/${slug}.md`;
+          content = serializeDocument(
+            { name: title, role, group: 'Персонажи', status: 'draft' },
+            `# ${title}\n\n## Коротко\n\n## Голос и манера речи\n- \n\n## Нужные спрайты\n- Нейтральный\n`
+          );
+        } else {
+          const folder = String(fd.get('folder') || '00_Meta');
+          const slug = slugifyId(title);
+          path = `${folder}/${slug}.md`;
+          content = serializeDocument(
+            { title, status: 'draft' },
+            `# ${title}\n\n`
+          );
+        }
+
+        await store.saveLocalEdit(path, content);
+        closeModal();
+        if (kind === 'scene' && appState.activeBranch) {
+          appState.focusCardId = slugifyId(String(fd.get('id') || title));
+          renderBranchView();
+        } else {
+          openFile(path);
+        }
+        scheduleAutoPush();
+      });
+    }
+  );
+}
+
+async function openHistoryModal(file) {
+  const localSnaps = await store.getSnapshots(file.path);
+
+  openModal(
+    'История версий',
+    `<div id="history-root"><p class="modal-text">Загрузка версий...</p></div>`,
+    async (sheet) => {
+      const root = sheet.querySelector('#history-root');
+      let remoteCommits = [];
+      let remoteErr = '';
+
+      if (store.isGitHubConfigured() && navigator.onLine) {
+        try {
+          remoteCommits = await fetchFileHistory(store.settings, file.path);
+        } catch (err) {
+          remoteErr = err.message || 'Не удалось загрузить историю с GitHub';
+        }
+      } else if (!store.isGitHubConfigured()) {
+        remoteErr = 'GitHub не подключён — показаны локальные снимки на этом устройстве.';
+      } else {
+        remoteErr = 'Нет интернета — показаны локальные снимки на этом устройстве.';
+      }
+
+      const renderDiffPanel = (oldContent, labelText) => {
+        const previewEl = root.querySelector('#history-preview');
+        const diff = simpleLineDiff(oldContent, file.content);
+        previewEl.innerHTML = `
+          <div class="diff-header">
+            <strong>${escapeHtml(labelText)} → текущая</strong>
+            <button type="button" class="btn btn-primary btn-sm" id="restore-version-btn">Восстановить</button>
+          </div>
+          <div class="diff-view">
+            ${diff.map((line) => `<div class="diff-line is-${line.type}">${line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' ')} ${escapeHtml(line.text)}</div>`).join('')}
+          </div>
+        `;
+        previewEl.querySelector('#restore-version-btn').addEventListener('click', async () => {
+          await store.saveLocalEdit(file.path, oldContent, 'restore');
+          closeModal();
+          showToast('Версия восстановлена');
+          if (appState.activeFilePath === file.path && appState.activeEditorHandle) {
+            appState.activeEditorHandle.setContent(oldContent);
+          }
+          scheduleAutoPush();
+        });
+      };
+
+      const localHtml = localSnaps.length ? `
+        <div class="settings-section-title" style="margin-bottom:6px">Локальные снимки (${localSnaps.length})</div>
+        <div class="history-list" style="margin-bottom:14px">
+          ${localSnaps.map((s, idx) => `
+            <button type="button" class="history-row" data-snap-idx="${idx}">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(s.reason === 'restore' ? 'Перед восстановлением' : (s.reason === 'before_delete' ? 'Перед удалением' : 'Автоснимок'))}</div>
+                <div class="row-sub">${escapeHtml(s.author || 'локально')} · ${escapeHtml(formatTime(s.createdAt))}</div>
+              </div>
+              <div class="row-meta">${countWords(s.content)} сл.</div>
+            </button>
+          `).join('')}
+        </div>
+      ` : '';
+
+      const remoteHtml = remoteCommits.length ? `
+        <div class="settings-section-title" style="margin-bottom:6px">Версии в приватном GitHub (${remoteCommits.length})</div>
+        <div class="history-list">
+          ${remoteCommits.map((c) => `
+            <button type="button" class="history-row" data-commit="${escapeHtml(c.sha)}">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(c.message)}</div>
+                <div class="row-sub">${escapeHtml(c.author)} · ${escapeHtml(formatTime(c.date))}</div>
+              </div>
+              <div class="row-meta"><code>${escapeHtml(c.shortSha)}</code></div>
+            </button>
+          `).join('')}
+        </div>
+      ` : (remoteErr ? `<p class="modal-text">${escapeHtml(remoteErr)}</p>` : '');
+
+      root.innerHTML = `${localHtml}${remoteHtml || (!localSnaps.length ? '<div class="empty-state"><p>Пока нет сохранённых версий.</p></div>' : '')}<div id="history-preview"></div>`;
+
+      root.querySelectorAll('[data-snap-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const snap = localSnaps[Number(btn.getAttribute('data-snap-idx'))];
+          if (snap) renderDiffPanel(snap.content, `Снимок ${formatTime(snap.createdAt)}`);
+        });
+      });
+
+      root.querySelectorAll('[data-commit]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const sha = btn.getAttribute('data-commit');
+          const previewEl = root.querySelector('#history-preview');
+          previewEl.innerHTML = `<p class="modal-text">Загрузка версии...</p>`;
+          try {
+            const oldData = await fetchFileContent(store.settings, file.path, sha);
+            renderDiffPanel(oldData.content, `Коммит ${sha.slice(0, 7)}`);
+          } catch (err) {
+            previewEl.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
+          }
+        });
+      });
+    },
+    true
+  );
+}
+
+function openConflictModal(file) {
+  if (!file.conflict) return;
+  openModal(
+    'Конфликт версий',
+    `
+      <p class="modal-text">Этот файл одновременно изменили вы и ваш соавтор. Выберите, какую версию сохранить (вторую можно предварительно скопировать).</p>
+      <div class="conflict-grid">
+        <div class="conflict-col">
+          <div class="conflict-head">Ваша версия (на устройстве)</div>
+          <pre class="conflict-code">${escapeHtml(file.content)}</pre>
+        </div>
+        <div class="conflict-col">
+          <div class="conflict-head">Версия на GitHub</div>
+          <pre class="conflict-code">${escapeHtml(file.conflict.content)}</pre>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-take-remote>Принять с GitHub</button>
+        <button type="button" class="btn btn-primary" data-keep-local>Оставить мою</button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelector('[data-take-remote]').addEventListener('click', async () => {
+        await store.putFileRecord({
+          ...file,
+          content: file.conflict.content,
+          baseSha: file.conflict.sha,
+          dirty: false,
+          conflict: null,
+          lastSyncedAt: Date.now()
+        });
+        closeModal();
+        showToast('Принята версия с GitHub');
+        render();
+      });
+      sheet.querySelector('[data-keep-local]').addEventListener('click', async () => {
+        const updated = {
+          ...file,
+          baseSha: file.conflict.sha,
+          dirty: true,
+          conflict: null
+        };
+        await store.putFileRecord(updated);
+        closeModal();
+        await triggerSync(true);
+        render();
+      });
+    },
+    true
+  );
+}
+
+function buildAiBundleMarkdown() {
+  const files = store.getFilesList().sort((a, b) => a.path.localeCompare(b.path));
+  const lines = [
+    '# Полный сценарий визуальной новеллы',
+    '',
+    'Ниже собраны концепт, переменные, персонажи и все сцены в формате Markdown.',
+    'Переходы обозначены как `-> id_сцены`.',
+    ''
+  ];
+  for (const f of files) {
+    lines.push(`---`);
+    lines.push(`## FILE: ${f.path}`);
+    lines.push('');
+    lines.push(f.content.trim());
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+function openAiExportModal() {
+  const bundle = buildAiBundleMarkdown();
+  openModal(
+    'Экспорт для ИИ',
+    `
+      <p class="modal-text">Весь проект (концепт, персонажи, переменные и все сцены) собран в один чистый Markdown-файл. Удобно вставить в чат с ИИ, чтобы сгенерировать код новеллы.</p>
+      <textarea class="export-preview" readonly>${escapeHtml(bundle)}</textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="dl-md-btn">${icon('download', 16)}<span>Скачать .md</span></button>
+        <button type="button" class="btn btn-primary" id="copy-bundle-btn">${icon('copy', 16)}<span>Скопировать всё</span></button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelector('#copy-bundle-btn').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(bundle);
+          showToast('Весь сценарий скопирован');
+        } catch {
+          showToast('Не удалось скопировать', 'error');
+        }
+      });
+      sheet.querySelector('#dl-md-btn').addEventListener('click', () => {
+        const blob = new Blob([bundle], { type: 'text/markdown;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'visual-novel-script.md';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+    },
+    true
+  );
+}
+
+function openSettingsModal() {
+  const s = store.settings;
+  openModal(
+    'Настройки и GitHub',
+    `
+      <form class="form-stack" id="settings-form">
+        <div class="settings-section-title">Синхронизация через GitHub</div>
+        <div class="form-row-2">
+          <label class="field">
+            <span>Владелец (логин GitHub)</span>
+            <input type="text" name="owner" value="${escapeHtml(s.owner)}" placeholder="username" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Репозиторий</span>
+            <input type="text" name="repo" value="${escapeHtml(s.repo)}" placeholder="my-vn-script" autocomplete="off">
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label class="field">
+            <span>Ветка</span>
+            <input type="text" name="branch" value="${escapeHtml(s.branch || 'main')}" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Ваше имя (для коммитов)</span>
+            <input type="text" name="authorName" value="${escapeHtml(s.authorName)}" placeholder="Саша" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>GitHub Token (Fine-grained PAT, права Contents: Read & Write)</span>
+          <input type="password" name="token" value="${escapeHtml(s.token)}" placeholder="github_pat_..." autocomplete="off">
+        </label>
+        <label class="check-field">
+          <input type="checkbox" name="appendOnlyBackup" ${s.appendOnlyBackup !== false ? 'checked' : ''}>
+          <span>Только автосохранение с версиями (не удалять файлы из резервного репо — переносить в 99_Archive)</span>
+        </label>
+        <label class="check-field">
+          <input type="checkbox" name="autoSync" ${s.autoSync ? 'checked' : ''}>
+          <span>Автоматически сохранять в GitHub через 3 сек после правки</span>
+        </label>
+
+        <div class="settings-btn-row">
+          <button type="submit" class="btn btn-primary">Сохранить</button>
+          <button type="button" class="btn" id="test-gh-btn">Проверить и синхр.</button>
+        </div>
+
+        <hr class="divider">
+
+        <div class="settings-section-title">Оформление и инструменты</div>
+        <div class="settings-btn-row">
+          <button type="button" class="btn" id="toggle-theme-btn">
+            ${icon(s.theme === 'dark' ? 'sun' : 'moon', 16)}
+            <span>${s.theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</span>
+          </button>
+          <button type="button" class="btn" id="export-ai-settings">
+            ${icon('sparkles', 16)}<span>Экспорт для ИИ</span>
+          </button>
+          <button type="button" class="btn" id="backup-json-btn">
+            ${icon('download', 16)}<span>Бэкап JSON</span>
+          </button>
+          <button type="button" class="btn" id="push-starter-btn">
+            Залить файлы в репу
+          </button>
+          <button type="button" class="btn" id="reset-clean-btn">
+            Начать с чистого листа
+          </button>
+        </div>
+        ${s.lastSyncAt ? `<div class="settings-footnote">Последняя синхронизация: ${escapeHtml(formatTime(s.lastSyncAt))}</div>` : ''}
+      </form>
+    `,
+    (sheet) => {
+      const form = sheet.querySelector('#settings-form');
+      const readPatch = () => {
+        const fd = new FormData(form);
+        return {
+          owner: String(fd.get('owner') || '').trim(),
+          repo: String(fd.get('repo') || '').trim(),
+          branch: String(fd.get('branch') || 'main').trim() || 'main',
+          authorName: String(fd.get('authorName') || '').trim(),
+          token: String(fd.get('token') || '').trim(),
+          appendOnlyBackup: Boolean(form.querySelector('[name="appendOnlyBackup"]').checked),
+          autoSync: Boolean(form.querySelector('[name="autoSync"]').checked)
+        };
+      };
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        await store.saveSettings(readPatch());
+        closeModal();
+        showToast('Настройки сохранены');
+        renderTopbar();
+      });
+
+      sheet.querySelector('#test-gh-btn').addEventListener('click', async () => {
+        const patch = readPatch();
+        await store.saveSettings(patch);
+        try {
+          const info = await testConnection(store.settings);
+          showToast(`Подключено к ${info.fullName}`);
+          await triggerSync(true);
+          closeModal();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      sheet.querySelector('#toggle-theme-btn').addEventListener('click', async () => {
+        const next = store.settings.theme === 'dark' ? 'light' : 'dark';
+        await store.saveSettings({ theme: next });
+        applyTheme(next);
+        openSettingsModal();
+      });
+
+      sheet.querySelector('#export-ai-settings').addEventListener('click', () => {
+        closeModal();
+        openAiExportModal();
+      });
+
+      sheet.querySelector('#backup-json-btn').addEventListener('click', () => {
+        const data = JSON.stringify(store.getFilesList(false), null, 2);
+        const blob = new Blob([data], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `vn-studio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+
+      sheet.querySelector('#push-starter-btn').addEventListener('click', async () => {
+        const patch = readPatch();
+        await store.saveSettings(patch);
+        if (!store.isGitHubConfigured()) {
+          showToast('Сначала заполните GitHub репозиторий и токен', 'error');
+          return;
+        }
+        try {
+          await testConnection(store.settings);
+          const files = store.getFilesList(false);
+          for (const f of files) {
+            if (!f.baseSha) {
+              try {
+                const res = await pushFile(store.settings, f, `Init ${f.path}`);
+                await store.putFileRecord({ ...f, baseSha: res.sha, dirty: false, isNew: false, lastSyncedAt: Date.now() });
+              } catch (err) {
+                if (err.code !== 'CONFLICT') throw err;
+              }
+            }
+          }
+          await triggerSync(true);
+          closeModal();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      sheet.querySelector('#reset-clean-btn').addEventListener('click', () => {
+        openConfirmModal(
+          'Очистить локальный проект?',
+          'Все локальные файлы будут заменены чистым стартовым шаблоном (концепт, пустые переменные и одна пустая сцена «Начало»). Файлы на GitHub это не удалит.',
+          'Очистить',
+          async () => {
+            destroyBoard();
+            appState.activeFilePath = null;
+            appState.activeBranch = null;
+            await store.resetToCleanWorkspace();
+            render();
+            showToast('Чистый проект готов');
+          },
+          true
+        );
+      });
+    },
+    true
+  );
+}
+
+// ---------- Boot ----------
+
+async function boot() {
+  await store.init();
+  applyTheme(store.settings.theme);
+  render();
+
+  // Sync automatically on open and when network returns
+  if (store.isGitHubConfigured() && navigator.onLine) {
+    triggerSync(false);
+  }
+
+  // Flush any pending keystroke save immediately when closing tab, locking phone, or switching app
+  const flushPending = () => {
+    if (saveDebounceTimer) {
+      clearTimeout(saveDebounceTimer);
+      saveDebounceTimer = null;
+    }
+    if (pendingSaveTask) {
+      pendingSaveTask();
+    }
+  };
+
+  window.addEventListener('pagehide', flushPending);
+  window.addEventListener('beforeunload', flushPending);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPending();
+    } else if (document.visibilityState === 'visible' && store.isGitHubConfigured() && navigator.onLine && store.getDirtyFiles().length > 0) {
+      triggerSync(false);
+    }
+  });
+
+  window.addEventListener('online', () => {
+    renderTopbar();
+    if (store.isGitHubConfigured()) triggerSync(true);
+  });
+  window.addEventListener('offline', () => renderTopbar());
+
+  // Periodic background retry for any unsaved offline edits
+  if (retryInterval) clearInterval(retryInterval);
+  retryInterval = setInterval(() => {
+    if (store.isGitHubConfigured() && store.settings.autoSync && navigator.onLine && store.getDirtyFiles().length > 0) {
+      triggerSync(false);
+    }
+  }, 30000);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !elModalRoot.hidden) {
+      closeModal();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (store.isGitHubConfigured()) triggerSync(true);
+      else showToast('Сохранено локально на устройстве');
+    }
+  });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+}
+
+boot();
