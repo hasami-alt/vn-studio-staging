@@ -155,6 +155,7 @@ export function renderEditorView(container, file, ctx) {
           <button type="button" class="tool-btn" data-add-block="stage"><span>Фон / звук</span></button>
           <button type="button" class="tool-btn" data-add-block="choice">${icon('choice', 15)}<span>Выбор</span></button>
           <button type="button" class="tool-btn" data-add-block="next">${icon('arrowRight', 15)}<span>Переход</span></button>
+          <button type="button" class="tool-btn" data-action="attach-file">${icon('paperclip', 15)}<span>Файл</span></button>
         </div>
         <div class="quick-insert-bar md-toolbar" hidden>
           ${isScene ? `
@@ -163,10 +164,12 @@ export function renderEditorView(container, file, ctx) {
             <button type="button" class="tool-btn" data-insert="stage"><span>[Фон/эмоция]</span></button>
             <button type="button" class="tool-btn" data-insert="action"><span>*Действие*</span></button>
             <button type="button" class="tool-btn" data-insert="next">${icon('arrowRight', 15)}<span>Переход</span></button>
+            <button type="button" class="tool-btn" data-action="attach-file">${icon('paperclip', 15)}<span>Файл</span></button>
           ` : `
             <button type="button" class="tool-btn" data-insert="h2"><span>Заголовок</span></button>
             <button type="button" class="tool-btn" data-insert="bullet"><span>Список</span></button>
             <button type="button" class="tool-btn" data-insert="check"><span>Чеклист</span></button>
+            <button type="button" class="tool-btn" data-action="attach-file">${icon('paperclip', 15)}<span>Файл</span></button>
           `}
         </div>
         <div class="editor-stats">
@@ -466,10 +469,15 @@ export function renderEditorView(container, file, ctx) {
   };
 
   const updatePreview = () => {
-    preview.innerHTML = renderMarkdown(state.body);
+    preview.innerHTML = renderMarkdown(state.body, ctx.lookupAsset);
     preview.querySelectorAll('[data-jump]').forEach((el) => {
       el.addEventListener('click', () => {
         ctx.onJumpToScene?.(el.getAttribute('data-jump'));
+      });
+    });
+    preview.querySelectorAll('[data-open-asset]').forEach((el) => {
+      el.addEventListener('click', () => {
+        ctx.onOpenAsset?.(el.getAttribute('data-open-asset'));
       });
     });
   };
@@ -523,6 +531,21 @@ export function renderEditorView(container, file, ctx) {
 
   container.querySelectorAll('[data-add-block]').forEach((btn) => {
     btn.addEventListener('click', () => addBlock(btn.getAttribute('data-add-block')));
+  });
+
+  container.querySelectorAll('[data-action="attach-file"]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ctx.onAttachFile?.((assetName) => {
+        if (state.mode === 'blocks' && isScene) {
+          const blk = { id: nextBlockId(), type: 'action', text: `![[${assetName}]]` };
+          state.blocks.push(blk);
+          syncFromBlocks();
+          renderBlocks(blk.id);
+        } else {
+          insertAtCursor(textarea, `\n![[${assetName}]]\n`);
+        }
+      });
+    });
   });
 
   container.querySelector('[data-action="play-scene"]')?.addEventListener('click', () => {
