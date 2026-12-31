@@ -43,6 +43,18 @@ export const DEFAULT_SETTINGS = {
 
 function openDB() {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('База занята другой открытой вкладкой VN Studio. Закройте все остальные вкладки этого сайта и обновите страницу.'));
+    }, 2500);
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
     // Open without forcing a version bump so older open tabs never deadlock on upgrade
     const req = indexedDB.open(DB_NAME);
     req.onupgradeneeded = () => {
@@ -55,7 +67,7 @@ function openDB() {
       }
     };
     req.onblocked = () => {
-      reject(new Error('Закройте другие старые вкладки VN Studio и обновите страницу.'));
+      done(reject, new Error('Закройте другие старые вкладки VN Studio и обновите страницу.'));
     };
     req.onsuccess = () => {
       const db = req.result;
@@ -70,17 +82,17 @@ function openDB() {
           if (!udb.objectStoreNames.contains(FILES_STORE)) udb.createObjectStore(FILES_STORE, { keyPath: 'path' });
           if (!udb.objectStoreNames.contains(META_STORE)) udb.createObjectStore(META_STORE, { keyPath: 'key' });
         };
-        up.onblocked = () => reject(new Error('Закройте другие старые вкладки VN Studio и обновите страницу.'));
+        up.onblocked = () => done(reject, new Error('Закройте другие старые вкладки VN Studio и обновите страницу.'));
         up.onsuccess = () => {
           up.result.onversionchange = () => up.result.close();
-          resolve(up.result);
+          done(resolve, up.result);
         };
-        up.onerror = () => reject(up.error);
+        up.onerror = () => done(reject, up.error);
         return;
       }
-      resolve(db);
+      done(resolve, db);
     };
-    req.onerror = () => reject(req.error);
+    req.onerror = () => done(reject, req.error);
   });
 }
 
