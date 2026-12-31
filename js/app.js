@@ -10,6 +10,18 @@ import {
 } from './github.js';
 import { isStrongPassword } from './crypto.js';
 import {
+  MAX_ASSET_BYTES,
+  formatBytes,
+  getAssetTypeLabel,
+  guessMimeFromName,
+  isAudioMime,
+  isImageMime,
+  isPdfMime,
+  isVideoMime,
+  readFileAsDataUrl,
+  sanitizeFileName
+} from './assets.js';
+import {
   STATUS_LABELS,
   buildSceneGraph,
   countWords,
@@ -219,7 +231,7 @@ function renderTopbar() {
     const parsed = parseDocument(activeFile.content, activeFile.path);
     const title = parsed.meta.title || parsed.meta.name || activeFile.path.split('/').pop();
     leftHtml = `
-      <button type="button" class="icon-btn back-btn" data-go-back aria-label="Назад">${icon('back', 22)}</button>
+      <button type="button" class="icon-btn back-btn" data-go-back aria-label="Закрыть файл" title="Закрыть файл">${icon('close', 21)}</button>
       <h1 class="topbar-title is-file" id="topbar-title">${escapeHtml(title)}</h1>
     `;
   } else if (appState.activeBranch) {
@@ -704,8 +716,153 @@ function renderCharactersList() {
   elWorkspace.querySelector('[data-new-item="character"]')?.addEventListener('click', () => openNewItemModal('character'));
 }
 
+function lookupAsset(ref) {
+  const clean = String(ref || '').trim();
+  const list = store.getFilesList().filter((f) => f.isBinary || f.path.startsWith('assets/'));
+  const direct = list.find((f) => f.path === clean || f.path === `assets/${clean}`);
+  if (direct) return direct;
+  const lower = clean.toLowerCase();
+  return list.find((f) => (f.name || f.path.split('/').pop()).toLowerCase() === lower) || null;
+}
+
+function pickAndUploadFiles(onUploaded) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.accept = 'image/*,audio/*,video/*,.pdf,.txt,.json,.csv,.doc,.docx,.zip';
+  input.addEventListener('change', async () => {
+    const chosen = Array.from(input.files || []);
+    if (!chosen.length) return;
+    let lastUploaded = null;
+    for (const file of chosen) {
+      if (file.size > MAX_ASSET_BYTES) {
+        showToast(`${file.name} больше 15 МБ`, 'error');
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const safeName = sanitizeFileName(file.name);
+        const path = `assets/${safeName}`;
+        const mime = file.type || guessMimeFromName(safeName);
+        const existing = store.getFile(path);
+        await store.putFileRecord({
+          path,
+          name: safeName,
+          mime,
+          size: file.size,
+          dataUrl,
+          content: '',
+          isBinary: true,
+          baseSha: existing ? existing.baseSha : null,
+          dirty: true,
+          isNew: !(existing && existing.baseSha),
+          deleted: false,
+          conflict: null,
+          updatedAt: Date.now(),
+          lastSyncedAt: existing ? existing.lastSyncedAt : null
+        });
+        lastUploaded = safeName;
+      } catch (err) {
+        showToast(err.message || 'Ошибка загрузки файла', 'error');
+      }
+    }
+    if (lastUploaded) {
+      showToast(`Файл загружен: ${lastUploaded}`);
+      onUploaded?.(lastUploaded);
+      scheduleAutoPush();
+      renderTopbar();
+      if (!appState.activeFilePath) renderWorkspace();
+    }
+  });
+  input.click();
+}
+
+function openAssetViewer(assetPath) {
+  const asset = lookupAsset(assetPath);
+  if (!asset) {
+    showToast('Файл не найден', 'error');
+    return;
+  }
+  const name = asset.name || asset.path.split('/').pop();
+  const mime = asset.mime || guessMimeFromName(name);
+  const typeLabel = getAssetTypeLabel(mime, name);
+
+  let previewHtml;
+  if (isImageMime(mime, name)) {
+    previewHtml = `<div class="asset-viewer-media is-image"><img src="${escapeHtml(asset.dataUrl || '')}" alt="${escapeHtml(name)}"></div>`;
+  } else if (isAudioMime(mime, name)) {
+    previewHtml = `
+      <div class="asset-viewer-media is-audio">
+        <div class="asset-audio-name">${escapeHtml(name)}</div>
+        <audio controls autoplay src="${escapeHtml(asset.dataUrl || '')}"></audio>
+      </div>
+    `;
+  } else if (isVideoMime(mime, name)) {
+    previewHtml = `<div class="asset-viewer-media is-video"><video controls src="${escapeHtml(asset.dataUrl || '')}"></video></div>`;
+  } else if (isPdfMime(mime, name)) {
+    previewHtml = `<div class="asset-viewer-media is-pdf"><iframe src="${escapeHtml(asset.dataUrl || '')}" title="${escapeHtml(name)}"></iframe></div>`;
+  } else {
+    previewHtml = `
+      <div class="asset-viewer-media is-generic">
+        <p>${escapeHtml(typeLabel)} · ${escapeHtml(formatBytes(asset.size || 0))}</p>
+        <p><code>${escapeHtml(mime)}</code></p>
+      </div>
+    `;
+  }
+
+  openModal(
+    name,
+    `
+      ${previewHtml}
+      <div class="asset-viewer-meta">
+        <span>${escapeHtml(typeLabel)} · ${escapeHtml(formatBytes(asset.size || 0))} · <code>![[${escapeHtml(name)}]]</code></span>
+      </div>
+      <div class="asset-viewer-actions">
+        <button type="button" class="btn btn-sm" id="av-copy">${icon('copy', 15)}<span>Ссылка</span></button>
+        <button type="button" class="btn btn-sm" id="av-download">${icon('download', 15)}<span>Скачать</span></button>
+        <button type="button" class="btn btn-sm danger-hover" id="av-delete">${icon('trash', 15)}<span>Удалить</span></button>
+        <button type="button" class="btn btn-primary btn-sm" data-close-modal>${icon('close', 15)}<span>Закрыть</span></button>
+      </div>
+    `,
+    (sheet) => {
+      sheet.querySelector('#av-copy').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(`![[${name}]]`);
+          showToast(`Скопировано: ![[${name}]]`);
+        } catch {
+          showToast('Не удалось скопировать', 'error');
+        }
+      });
+      sheet.querySelector('#av-download').addEventListener('click', () => {
+        const a = document.createElement('a');
+        a.href = asset.dataUrl || '';
+        a.download = name;
+        a.click();
+      });
+      sheet.querySelector('#av-delete').addEventListener('click', () => {
+        openConfirmModal(
+          'Удалить файл?',
+          `Файл ${name} будет удалён локально (в приватном резервном репозитории он перейдёт в 99_Archive/).`,
+          'Удалить',
+          async () => {
+            await store.markDeleted(asset.path);
+            closeModal();
+            showToast('Файл удалён');
+            scheduleAutoPush();
+            renderWorkspace();
+          },
+          true
+        );
+      });
+    },
+    true
+  );
+}
+
 function renderDocsList() {
-  const files = store.getFilesList().filter((f) => getCategory(f.path) === 'doc');
+  const all = store.getFilesList();
+  const files = all.filter((f) => getCategory(f.path) === 'doc');
+  const assets = all.filter((f) => getCategory(f.path) === 'asset' || f.isBinary);
   const grouped = new Map();
   for (const f of files) {
     const { meta } = parseDocument(f.content, f.path);
@@ -713,6 +870,34 @@ function renderDocsList() {
     if (!grouped.has(group)) grouped.set(group, []);
     grouped.get(group).push({ file: f, meta });
   }
+
+  const assetsHtml = assets.length ? `
+    <section class="list-section">
+      <div class="list-section-head">
+        <h2>Файлы и медиа</h2>
+        <span>${assets.length}</span>
+      </div>
+      <div class="asset-grid">
+        ${assets.map((a) => {
+          const name = a.name || a.path.split('/').pop();
+          const mime = a.mime || guessMimeFromName(name);
+          const isImg = isImageMime(mime, name);
+          return `
+            <button type="button" class="asset-tile" data-open-asset="${escapeHtml(a.path)}">
+              ${isImg
+                ? `<div class="asset-thumb"><img src="${escapeHtml(a.dataUrl || '')}" alt="${escapeHtml(name)}" loading="lazy"></div>`
+                : `<div class="asset-thumb is-icon"><span>${escapeHtml(getAssetTypeLabel(mime, name))}</span></div>`
+              }
+              <div class="asset-tile-info">
+                <div class="asset-tile-name">${escapeHtml(name)}</div>
+                <div class="asset-tile-sub">${escapeHtml(formatBytes(a.size || 0))}${a.dirty ? ' · не сохр.' : ''}</div>
+              </div>
+            </button>
+          `;
+        }).join('')}
+      </div>
+    </section>
+  ` : '';
 
   const sectionsHtml = Array.from(grouped.entries()).map(([group, items]) => `
     <section class="list-section">
@@ -727,7 +912,7 @@ function renderDocsList() {
               <div class="row-title">${escapeHtml(meta.title || file.path.split('/').pop())}</div>
               <div class="row-sub">${escapeHtml(file.path)}</div>
             </div>
-            <div class="row-meta">${file.dirty ? 'правка' : `${countWords(file.content)} сл.`}</div>
+            <div class="row-meta">${file.dirty ? 'не сохр.' : `${countWords(file.content)} сл.`}</div>
           </button>
         `).join('')}
       </div>
@@ -737,19 +922,25 @@ function renderDocsList() {
   elWorkspace.innerHTML = `
     <div class="list-container">
       <div class="workspace-summary">
-        <span>${files.length} документов</span>
+        <span>${files.length} док. · ${assets.length} файл.</span>
         <div class="summary-actions">
+          <button type="button" class="btn btn-sm" data-upload-asset>${icon('paperclip', 15)}<span>Файл</span></button>
           <button type="button" class="btn btn-sm" data-manage-cats>Направления</button>
           <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
         </div>
       </div>
-      ${sectionsHtml || '<div class="empty-state"><p>Создайте файл концепта, лора или списка арта.</p></div>'}
+      ${assetsHtml}
+      ${sectionsHtml || (!assetsHtml ? '<div class="empty-state"><p>Создайте документ или загрузите фото, аудио и другие файлы.</p></div>' : '')}
     </div>
   `;
 
   elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
     btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
   });
+  elWorkspace.querySelectorAll('[data-open-asset]').forEach((btn) => {
+    btn.addEventListener('click', () => openAssetViewer(btn.getAttribute('data-open-asset')));
+  });
+  elWorkspace.querySelector('[data-upload-asset]')?.addEventListener('click', () => pickAndUploadFiles());
   elWorkspace.querySelector('[data-manage-cats]')?.addEventListener('click', () => openManageCategoriesModal());
   elWorkspace.querySelector('[data-new-item="doc"]')?.addEventListener('click', () => openNewItemModal('doc'));
 }
@@ -1092,6 +1283,9 @@ function renderWorkspace() {
         onPickSceneTarget: (onPick) => openScenePickerModal(onPick),
         getCharacters: () => getAllCharacters(),
         getSceneOptions: () => buildSceneGraph(store.getFilesList()).nodes.map((n) => ({ id: n.id, title: n.title, group: n.group })),
+        lookupAsset: (ref) => lookupAsset(ref),
+        onOpenAsset: (assetPath) => openAssetViewer(assetPath),
+        onAttachFile: (onUploaded) => pickAndUploadFiles(onUploaded),
         onCreateSceneFromEditor: async (titleHint, groupHint) => {
           const newId = uniqueSceneId(titleHint || 'scene');
           await createSceneById(newId, titleHint || newId, groupHint || 'Старт', false);
@@ -1973,7 +2167,7 @@ function openConflictModal(file) {
 }
 
 function buildAiBundleMarkdown() {
-  const files = store.getFilesList().sort((a, b) => a.path.localeCompare(b.path));
+  const files = store.getFilesList().filter((f) => !f.isBinary && getCategory(f.path) !== 'asset').sort((a, b) => a.path.localeCompare(b.path));
   const lines = [
     '# Полный сценарий визуальной новеллы',
     '',
