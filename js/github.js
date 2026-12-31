@@ -170,14 +170,54 @@ export async function fetchFileHistory(settings, path, perPage = 25) {
   }));
 }
 
+export async function syncAuthHashes(store) {
+  const settings = store.getGitHubSettings();
+  if (!settings.owner || !settings.repo || !settings.token || !navigator.onLine) return false;
+  const authPath = 'auth/profiles.json';
+  let remoteSha = null;
+  let remoteRecords = null;
+
+  try {
+    const remote = await fetchFileContent(settings, authPath);
+    remoteSha = remote.sha;
+    remoteRecords = JSON.parse(remote.content);
+  } catch {
+    // auth/profiles.json does not exist yet in private repo
+  }
+
+  if (remoteRecords) {
+    await store.mergeRemotePasswordRecords(remoteRecords);
+  }
+
+  const localRecords = store.settings.profilePassRecords;
+  const localNewer = ['hsm', 'tetwel'].some((id) => {
+    const loc = localRecords?.[id]?.updatedAt || 0;
+    const rem = remoteRecords?.[id]?.updatedAt || 0;
+    return loc > rem;
+  });
+
+  if (!remoteRecords || localNewer) {
+    const payload = JSON.stringify(localRecords, null, 2);
+    await pushFile(
+      settings,
+      { path: authPath, content: payload, baseSha: remoteSha },
+      `Update password hashes (${settings.authorName || 'auth'})`
+    ).catch(() => {});
+  }
+  return true;
+}
+
 export async function syncWithGitHub(store, options = {}) {
-  const settings = store.settings;
+  const settings = store.getGitHubSettings();
   if (!store.isGitHubConfigured()) {
     return { status: 'unconfigured', pushed: 0, pulled: 0, conflicts: 0 };
   }
   if (!navigator.onLine) {
     return { status: 'offline', pushed: 0, pulled: 0, conflicts: 0 };
   }
+
+  // Sync ONLY salted PBKDF2 password hashes (never plaintext passwords)
+  await syncAuthHashes(store).catch(() => {});
 
   let pushed = 0;
   let pulled = 0;
@@ -289,10 +329,9 @@ export async function syncWithGitHub(store, options = {}) {
     }
   }
 
-  // 3. Remove clean local files that were deleted remotely (snapshot first so nothing is lost)
+  // 3. Remove clean local files that were deleted remotely (only if they were synced before)
   for (const local of store.getFilesList(false)) {
     if (local.baseSha && !local.dirty && !remoteMap.has(local.path)) {
-      await store.addSnapshot(local.path, local.content, 'remote', 'remote_removed').catch(() => {});
       await store.removeFileRecord(local.path);
     }
   }
