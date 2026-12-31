@@ -874,7 +874,15 @@ function renderWorkspace() {
         onResolveConflict: (f) => openConflictModal(f),
         onPlayScene: (sceneId) => launchPlaytest(sceneId),
         onPickCharacter: (onPick) => openCharacterPickerModal(onPick),
-        onPickSceneTarget: (onPick) => openScenePickerModal(onPick)
+        onPickSceneTarget: (onPick) => openScenePickerModal(onPick),
+        getCharacters: () => getAllCharacters(),
+        getSceneOptions: () => buildSceneGraph(store.getFilesList()).nodes.map((n) => ({ id: n.id, title: n.title, group: n.group })),
+        onCreateSceneFromEditor: async (titleHint, groupHint) => {
+          const newId = uniqueSceneId(titleHint || 'scene');
+          await createSceneById(newId, titleHint || newId, groupHint || 'Старт', false);
+          showToast(`Создана сцена «${titleHint || newId}»`);
+          return newId;
+        }
       });
       return;
     }
