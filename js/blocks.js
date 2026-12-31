@@ -70,23 +70,22 @@ export function parseBodyToBlocks(body = '') {
       continue;
     }
 
-    // Choice item - Text -> target (note)
+    // Choice item - Text -> target (note) — target may be empty while drafting
     const li = line.match(/^[-*+]\s+(.+)$/) || line.match(/^\d+[.)]\s+(.+)$/);
     if (li && li[1].includes('->')) {
       flushPendingEmotion();
       const parts = li[1].split('->');
       const text = parts[0].replace(/[*`]/g, '').trim();
-      const targetMatch = parts.slice(1).join('->').trim().match(/^`?([a-zA-Z0-9_./-]+)`?(?:\s*\(([^)]+)\))?/);
-      if (targetMatch) {
-        blocks.push({
-          id: nextBlockId(),
-          type: 'choice',
-          text,
-          target: targetMatch[1].trim(),
-          note: targetMatch[2] ? targetMatch[2].trim() : ''
-        });
-        continue;
-      }
+      const rest = parts.slice(1).join('->').trim();
+      const targetMatch = rest.match(/^`?([a-zA-Z0-9_./-]+)`?(?:\s*\(([^)]+)\))?/);
+      blocks.push({
+        id: nextBlockId(),
+        type: 'choice',
+        text,
+        target: targetMatch ? targetMatch[1].trim() : '',
+        note: targetMatch && targetMatch[2] ? targetMatch[2].trim() : ''
+      });
+      continue;
     }
 
     // Dialogue line **NAME:** text
