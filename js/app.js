@@ -118,8 +118,30 @@ function getSyncPill() {
   return { cls: 'is-ok', icon: 'check', label: 'Сохранено' };
 }
 
+function getAllNavItems() {
+  const custom = Array.isArray(store.settings.customTabs) ? store.settings.customTabs : [];
+  return [
+    ...NAV_ITEMS,
+    ...custom.map((t) => ({ id: `custom:${t.id}`, customId: t.id, label: t.label, folder: t.folder, iconName: 'docs', isCustom: true }))
+  ];
+}
+
 function renderNav() {
-  const navHtml = NAV_ITEMS.map((item) => {
+  const allItems = getAllNavItems();
+  const navHtml = allItems.map((item) => {
+    const active = !appState.activeFilePath && !appState.activeBranch && appState.tab === item.id;
+    return `
+      <div class="nav-row ${item.isCustom ? 'is-custom' : ''}">
+        <button type="button" class="nav-btn ${active ? 'is-active' : ''}" data-nav="${escapeHtml(item.id)}" aria-current="${active ? 'page' : 'false'}">
+          ${icon(item.iconName, 20)}
+          <span>${escapeHtml(item.label)}</span>
+        </button>
+        ${item.isCustom ? `<button type="button" class="nav-del-btn" data-del-tab="${escapeHtml(item.customId)}" title="Убрать вкладку" aria-label="Убрать вкладку">${icon('close', 13)}</button>` : ''}
+      </div>
+    `;
+  }).join('');
+
+  const mobileNavHtml = NAV_ITEMS.map((item) => {
     const active = !appState.activeFilePath && !appState.activeBranch && appState.tab === item.id;
     return `
       <button type="button" class="nav-btn ${active ? 'is-active' : ''}" data-nav="${item.id}" aria-current="${active ? 'page' : 'false'}">
@@ -134,18 +156,20 @@ function renderNav() {
       <div class="brand-mark">${icon('map', 18)}</div>
       <div class="brand-name">VN Studio</div>
     </div>
-    <nav class="sidebar-nav">${navHtml}</nav>
-    <div class="sidebar-bottom">
-      <button type="button" class="sidebar-util" data-open-ai-export>
-        ${icon('sparkles', 18)}<span>Экспорт для ИИ</span>
+    <nav class="sidebar-nav">
+      ${navHtml}
+      <button type="button" class="nav-add-subtle" data-add-custom-tab title="Добавить вкладку" aria-label="Добавить вкладку">
+        ${icon('plus', 15)}<span>Добавить вкладку</span>
       </button>
+    </nav>
+    <div class="sidebar-bottom">
       <button type="button" class="sidebar-util" data-open-settings>
         ${icon('settings', 18)}<span>Настройки</span>
       </button>
     </div>
   `;
 
-  elBottomNav.innerHTML = navHtml;
+  elBottomNav.innerHTML = mobileNavHtml;
   elBottomNav.hidden = Boolean(appState.activeFilePath || appState.activeBranch);
 
   document.querySelectorAll('[data-nav]').forEach((btn) => {
@@ -161,8 +185,29 @@ function renderNav() {
     });
   });
 
+  elSidebar.querySelector('[data-add-custom-tab]')?.addEventListener('click', openAddCustomTabModal);
+
+  elSidebar.querySelectorAll('[data-del-tab]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute('data-del-tab');
+      const tab = (store.settings.customTabs || []).find((t) => t.id === id);
+      if (!tab) return;
+      openConfirmModal(
+        `Убрать вкладку «${tab.label}»?`,
+        `Вкладка исчезнет из боковой панели. Сами .md файлы в папке ${tab.folder}/ останутся в разделе «Документы» и в GitHub.`,
+        'Убрать',
+        async () => {
+          const next = (store.settings.customTabs || []).filter((t) => t.id !== id);
+          await store.saveSettings({ customTabs: next });
+          if (appState.tab === `custom:${id}`) appState.tab = 'docs';
+          render();
+        }
+      );
+    });
+  });
+
   elSidebar.querySelector('[data-open-settings]')?.addEventListener('click', openSettingsModal);
-  elSidebar.querySelector('[data-open-ai-export]')?.addEventListener('click', openAiExportModal);
 }
 
 function renderTopbar() {
@@ -189,13 +234,18 @@ function renderTopbar() {
       <input type="search" id="global-search" class="topbar-search" placeholder="Поиск по сценам, персам, тексту..." value="${escapeHtml(appState.searchQuery)}" autofocus>
     `;
   } else {
-    const tabTitle = {
-      scenes: 'Сцены',
-      map: 'Карта веток',
-      characters: 'Персонажи',
-      docs: 'Документы'
-    }[appState.tab] || 'VN Studio';
-    leftHtml = `<h1 class="topbar-title">${tabTitle}</h1>`;
+    const customTab = appState.tab.startsWith('custom:')
+      ? (store.settings.customTabs || []).find((t) => `custom:${t.id}` === appState.tab)
+      : null;
+    const tabTitle = customTab
+      ? customTab.label
+      : ({
+          scenes: 'Сцены',
+          map: 'Карта веток',
+          characters: 'Персонажи',
+          docs: 'Документы'
+        }[appState.tab] || 'VN Studio');
+    leftHtml = `<h1 class="topbar-title">${escapeHtml(tabTitle)}</h1>`;
   }
 
   const activeProfile = store.settings.activeProfile;
@@ -688,10 +738,7 @@ function renderDocsList() {
     <div class="list-container">
       <div class="workspace-summary">
         <span>${files.length} документов</span>
-        <div class="summary-actions">
-          <button type="button" class="btn btn-sm" data-open-ai-export>${icon('sparkles', 15)}<span>Для ИИ</span></button>
-          <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
-        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
       </div>
       ${sectionsHtml || '<div class="empty-state"><p>Создайте файл концепта, лора или списка арта.</p></div>'}
     </div>
@@ -701,7 +748,110 @@ function renderDocsList() {
     btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
   });
   elWorkspace.querySelector('[data-new-item="doc"]')?.addEventListener('click', () => openNewItemModal('doc'));
-  elWorkspace.querySelector('[data-open-ai-export]')?.addEventListener('click', openAiExportModal);
+}
+
+function renderCustomTabView(customTab) {
+  const prefix = `${customTab.folder}/`;
+  const files = store.getFilesList().filter((f) => f.path.startsWith(prefix));
+  const rows = files.map((f) => {
+    const { meta, body } = parseDocument(f.content, f.path);
+    const title = meta.title || meta.name || f.path.split('/').pop().replace(/\.md$/i, '');
+    return `
+      <button type="button" class="list-row ${f.conflict ? 'is-conflict' : ''}" data-open-file="${escapeHtml(f.path)}">
+        <div class="row-main">
+          <div class="row-title">${escapeHtml(title)}</div>
+          <div class="row-sub">${escapeHtml(f.path)}</div>
+        </div>
+        <div class="row-meta">${f.dirty ? 'не сохр.' : `${countWords(body)} сл.`}</div>
+      </button>
+    `;
+  }).join('');
+
+  elWorkspace.innerHTML = `
+    <div class="list-container">
+      <div class="workspace-summary">
+        <span>${files.length} записей</span>
+        <button type="button" class="btn btn-primary btn-sm" data-new-custom-doc>${icon('plus', 16)}<span>Запись</span></button>
+      </div>
+      <div class="list-rows">
+        ${rows || `<div class="empty-state"><p>Во вкладке «${escapeHtml(customTab.label)}» пока пусто.</p></div>`}
+      </div>
+    </div>
+  `;
+
+  elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
+  });
+  elWorkspace.querySelector('[data-new-custom-doc]')?.addEventListener('click', () => {
+    openModal(
+      `Новая запись — ${customTab.label}`,
+      `
+        <form class="form-stack" id="new-custom-doc-form">
+          <label class="field">
+            <span>Название</span>
+            <input type="text" name="title" required autofocus autocomplete="off">
+          </label>
+          <div class="modal-actions">
+            <button type="button" class="btn" data-cancel>Отмена</button>
+            <button type="submit" class="btn btn-primary">Создать</button>
+          </div>
+        </form>
+      `,
+      (sheet) => {
+        sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+        sheet.querySelector('#new-custom-doc-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const title = String(new FormData(e.target).get('title') || '').trim();
+          if (!title) return;
+          const slug = slugifyId(title);
+          const path = `${customTab.folder}/${slug}.md`;
+          const content = serializeDocument({ title, group: customTab.label, status: 'draft' }, `# ${title}\n\n`);
+          await store.saveLocalEdit(path, content);
+          closeModal();
+          openFile(path);
+          scheduleAutoPush();
+        });
+      }
+    );
+  });
+}
+
+function openAddCustomTabModal() {
+  openModal(
+    'Новая вкладка',
+    `
+      <form class="form-stack" id="add-tab-form">
+        <label class="field">
+          <span>Название раздела</span>
+          <input type="text" name="label" placeholder="Например: Локации, Музыка, Заметки" required autofocus autocomplete="off">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>Отмена</button>
+          <button type="submit" class="btn btn-primary">Добавить</button>
+        </div>
+      </form>
+    `,
+    (sheet) => {
+      sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      sheet.querySelector('#add-tab-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const label = String(new FormData(e.target).get('label') || '').trim();
+        if (!label) return;
+        const id = slugifyId(label) || `tab_${Date.now().toString(36)}`;
+        const folder = `05_${id}`;
+        const existing = Array.isArray(store.settings.customTabs) ? store.settings.customTabs : [];
+        if (existing.some((t) => t.id === id)) {
+          showToast('Такая вкладка уже есть', 'error');
+          return;
+        }
+        const nextTabs = [...existing, { id, label, folder }];
+        await store.saveSettings({ customTabs: nextTabs });
+        closeModal();
+        appState.tab = `custom:${id}`;
+        render();
+      });
+    }
+  );
 }
 
 function renderMapView() {
@@ -901,7 +1051,11 @@ function renderWorkspace() {
   if (appState.tab === 'scenes') renderScenesList();
   else if (appState.tab === 'map') renderMapView();
   else if (appState.tab === 'characters') renderCharactersList();
-  else renderDocsList();
+  else if (appState.tab.startsWith('custom:')) {
+    const customTab = (store.settings.customTabs || []).find((t) => `custom:${t.id}` === appState.tab);
+    if (customTab) renderCustomTabView(customTab);
+    else renderDocsList();
+  } else renderDocsList();
 }
 
 function render() {
