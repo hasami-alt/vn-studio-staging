@@ -42,6 +42,10 @@ export function renderEditorView(container, file, ctx) {
     blocks: isScene ? parseBodyToBlocks(parsed.body) : []
   };
 
+  const undoStack = [];
+  const MAX_UNDO = 60;
+  let lastTypingSnapAt = 0;
+
   const titleLabel = state.meta.title || state.meta.name || file.path.split('/').pop();
   const statusOptions = STATUS_ORDER.map(
     (s) => `<option value="${s}" ${state.meta.status === s ? 'selected' : ''}>${STATUS_LABELS[s]}</option>`
@@ -65,6 +69,9 @@ export function renderEditorView(container, file, ctx) {
         </div>
 
         <div class="editor-subbar-actions">
+          <button type="button" class="icon-btn" data-action="undo" title="Отменить действие (Ctrl+Z)" aria-label="Отменить действие" disabled>
+            ${icon('undo', 18)}
+          </button>
           ${isScene ? `
           <button type="button" class="icon-btn" data-action="play-scene" title="Проиграть с этой сцены" aria-label="Проиграть">
             ${icon('play', 18)}
@@ -188,6 +195,77 @@ export function renderEditorView(container, file, ctx) {
   const saveIndicator = container.querySelector('.save-indicator');
   const blocksToolbar = container.querySelector('.blocks-toolbar');
   const mdToolbar = container.querySelector('.md-toolbar');
+  const undoBtn = container.querySelector('[data-action="undo"]');
+
+  const updateUndoBtn = () => {
+    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+  };
+
+  const pushUndo = (force = true) => {
+    const now = Date.now();
+    if (!force && now - lastTypingSnapAt < 800) return;
+    const snap = {
+      body: state.body,
+      meta: JSON.parse(JSON.stringify(state.meta))
+    };
+    const top = undoStack[undoStack.length - 1];
+    if (top && top.body === snap.body && JSON.stringify(top.meta) === JSON.stringify(snap.meta)) {
+      return;
+    }
+    undoStack.push(snap);
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+    lastTypingSnapAt = now;
+    updateUndoBtn();
+  };
+
+  const performUndo = () => {
+    if (undoStack.length === 0) return;
+    const snap = undoStack.pop();
+    state.body = snap.body;
+    state.meta = snap.meta;
+    textarea.value = state.body;
+    if (isScene) state.blocks = parseBodyToBlocks(state.body);
+    ctx.onTitleChange?.(state.meta.title || state.meta.name || file.path.split('/').pop());
+    if (state.mode === 'blocks') renderBlocks();
+    else if (state.mode === 'preview') updatePreview();
+    emitChange();
+    updateUndoBtn();
+    ctx.onUndoToast?.();
+  };
+
+  const onEditorKeydown = (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (undoStack.length === 0) return;
+      e.preventDefault();
+      performUndo();
+    }
+  };
+  document.addEventListener('keydown', onEditorKeydown);
+
+  const describeBlock = (blk) => {
+    const clip = (s) => {
+      const t = String(s || '').trim().replace(/\s+/g, ' ');
+      return t.length > 48 ? `${t.slice(0, 48)}…` : t;
+    };
+    if (blk.type === 'dialogue') {
+      const head = blk.speaker ? `${blk.speaker}: ` : '';
+      return `Реплика «${head}${clip(blk.text || blk.emotion)}»`;
+    }
+    if (blk.type === 'action') return `Действие «${clip(blk.text)}»`;
+    if (blk.type === 'stage') return `${blk.kind || 'Фон'} «${clip(blk.value)}»`;
+    if (blk.type === 'choice') return `Выбор «${clip(blk.text || blk.target)}»`;
+    return `Переход → ${clip(blk.target)}`;
+  };
+
+  const hasBlockContent = (blk) => {
+    if (blk.type === 'dialogue') return Boolean((blk.text || '').trim() || (blk.emotion || '').trim());
+    if (blk.type === 'action') return Boolean((blk.text || '').trim());
+    if (blk.type === 'stage') return Boolean((blk.value || '').trim());
+    if (blk.type === 'choice') return Boolean((blk.text || '').trim() || (blk.target || '').trim());
+    return Boolean((blk.target || '').trim());
+  };
 
   textarea.value = state.body;
 
@@ -369,6 +447,7 @@ export function renderEditorView(container, file, ctx) {
         const field = input.getAttribute('data-blk-field');
         const evt = input.tagName === 'SELECT' ? 'change' : 'input';
         input.addEventListener(evt, () => {
+          pushUndo(evt === 'change');
           blk[field] = input.value;
           if (input.tagName === 'TEXTAREA') autoGrow(input);
           syncFromBlocks();
@@ -379,6 +458,7 @@ export function renderEditorView(container, file, ctx) {
           input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
+              pushUndo(true);
               const newBlk = {
                 id: nextBlockId(),
                 type: 'dialogue',
@@ -402,6 +482,7 @@ export function renderEditorView(container, file, ctx) {
             if (ctx.onCreateSceneFromEditor) {
               const newId = await ctx.onCreateSceneFromEditor(suggested, state.meta.group || 'Старт');
               if (newId) {
+                pushUndo(true);
                 blk.target = newId;
                 syncFromBlocks();
               }
@@ -409,6 +490,7 @@ export function renderEditorView(container, file, ctx) {
             renderBlocks();
             return;
           }
+          pushUndo(true);
           blk.target = targetSelect.value;
           syncFromBlocks();
         });
@@ -419,6 +501,7 @@ export function renderEditorView(container, file, ctx) {
           const dir = Number(btn.getAttribute('data-blk-move'));
           const targetIdx = idx + dir;
           if (targetIdx < 0 || targetIdx >= state.blocks.length) return;
+          pushUndo(true);
           const [item] = state.blocks.splice(idx, 1);
           state.blocks.splice(targetIdx, 0, item);
           syncFromBlocks();
@@ -427,6 +510,7 @@ export function renderEditorView(container, file, ctx) {
       });
 
       el.querySelector('[data-blk-dup]')?.addEventListener('click', () => {
+        pushUndo(true);
         const copy = { ...blk, id: nextBlockId() };
         state.blocks.splice(idx + 1, 0, copy);
         syncFromBlocks();
@@ -434,9 +518,17 @@ export function renderEditorView(container, file, ctx) {
       });
 
       el.querySelector('[data-blk-del]')?.addEventListener('click', () => {
-        state.blocks.splice(idx, 1);
-        syncFromBlocks();
-        renderBlocks();
+        const doRemove = () => {
+          pushUndo(true);
+          state.blocks.splice(idx, 1);
+          syncFromBlocks();
+          renderBlocks();
+        };
+        if (hasBlockContent(blk) && ctx.onConfirmDeleteBlock) {
+          ctx.onConfirmDeleteBlock(describeBlock(blk), doRemove);
+        } else {
+          doRemove();
+        }
       });
     });
 
@@ -451,6 +543,7 @@ export function renderEditorView(container, file, ctx) {
   };
 
   const addBlock = (type) => {
+    pushUndo(true);
     let blk;
     if (type === 'dialogue') {
       blk = { id: nextBlockId(), type: 'dialogue', speaker: getNextSpeakerSuggestion(), emotion: '', text: '' };
@@ -503,6 +596,7 @@ export function renderEditorView(container, file, ctx) {
   setMode(state.mode);
 
   textarea.addEventListener('input', () => {
+    pushUndo(false);
     state.body = textarea.value;
     emitChange();
   });
@@ -536,6 +630,7 @@ export function renderEditorView(container, file, ctx) {
   container.querySelectorAll('[data-action="attach-file"]').forEach((btn) => {
     btn.addEventListener('click', () => {
       ctx.onAttachFile?.((assetName) => {
+        pushUndo(true);
         if (state.mode === 'blocks' && isScene) {
           const blk = { id: nextBlockId(), type: 'action', text: `![[${assetName}]]` };
           state.blocks.push(blk);
@@ -547,6 +642,8 @@ export function renderEditorView(container, file, ctx) {
       });
     });
   });
+
+  undoBtn?.addEventListener('click', performUndo);
 
   container.querySelector('[data-action="play-scene"]')?.addEventListener('click', () => {
     ctx.onPlayScene?.(state.meta.id || file.path.split('/').pop().replace(/\.md$/i, ''));
@@ -578,30 +675,39 @@ export function renderEditorView(container, file, ctx) {
     btn.addEventListener('click', () => {
       const type = btn.getAttribute('data-insert');
       if (type === 'dialogue') {
-        ctx.onPickCharacter?.((name) => insertAtCursor(textarea, `\n\n**${name.toUpperCase()}:** `));
+        ctx.onPickCharacter?.((name) => { pushUndo(true); insertAtCursor(textarea, `\n\n**${name.toUpperCase()}:** `); });
       } else if (type === 'choice') {
-        ctx.onPickSceneTarget?.((targetId) => insertAtCursor(textarea, `\n- Текст выбора -> ${targetId}`));
+        ctx.onPickSceneTarget?.((targetId) => { pushUndo(true); insertAtCursor(textarea, `\n- Текст выбора -> ${targetId}`); });
       } else if (type === 'next') {
-        ctx.onPickSceneTarget?.((targetId) => insertAtCursor(textarea, `\n\n-> ${targetId}`));
+        ctx.onPickSceneTarget?.((targetId) => { pushUndo(true); insertAtCursor(textarea, `\n\n-> ${targetId}`); });
       } else if (type === 'stage') {
+        pushUndo(true);
         insertAtCursor(textarea, `\n[Фон: ]`, 1);
       } else if (type === 'action') {
+        pushUndo(true);
         insertAtCursor(textarea, `\n**`, 1);
       } else if (type === 'h2') {
+        pushUndo(true);
         insertAtCursor(textarea, `\n## `);
       } else if (type === 'bullet') {
+        pushUndo(true);
         insertAtCursor(textarea, `\n- `);
       } else if (type === 'check') {
+        pushUndo(true);
         insertAtCursor(textarea, `\n- [ ] `);
       }
     });
   });
 
   return {
+    destroy() {
+      document.removeEventListener('keydown', onEditorKeydown);
+    },
     updateSaveLabel(text) {
       if (saveIndicator) saveIndicator.textContent = text;
     },
     setContent(newRaw) {
+      pushUndo(true);
       const p = parseDocument(newRaw, file.path);
       state.meta = { ...p.meta };
       state.body = p.body;
