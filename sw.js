@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vn-studio-v5';
+const CACHE_NAME = 'vn-studio-v6';
 const APP_SHELL = [
   './',
   './index.html',
@@ -41,10 +41,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first when online (so updates appear immediately), cache fallback when offline
+  // Network-first with HTTP revalidation when online (instant deploys), cache fallback when offline
   if (url.origin === self.location.origin) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
