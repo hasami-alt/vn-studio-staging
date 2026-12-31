@@ -1,5 +1,5 @@
 import { icon } from './icons.js';
-import { IS_STAGING, PROFILES, store } from './store.js';
+import { DEFAULT_DOC_CATEGORIES, IS_STAGING, PROFILES, store } from './store.js';
 import {
   fetchFileContent,
   fetchFileHistory,
@@ -738,7 +738,10 @@ function renderDocsList() {
     <div class="list-container">
       <div class="workspace-summary">
         <span>${files.length} документов</span>
-        <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
+        <div class="summary-actions">
+          <button type="button" class="btn btn-sm" data-manage-cats>Направления</button>
+          <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
+        </div>
       </div>
       ${sectionsHtml || '<div class="empty-state"><p>Создайте файл концепта, лора или списка арта.</p></div>'}
     </div>
@@ -747,7 +750,69 @@ function renderDocsList() {
   elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
     btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
   });
+  elWorkspace.querySelector('[data-manage-cats]')?.addEventListener('click', () => openManageCategoriesModal());
   elWorkspace.querySelector('[data-new-item="doc"]')?.addEventListener('click', () => openNewItemModal('doc'));
+}
+
+function getDocCategories() {
+  const list = store.settings.docCategories;
+  return (Array.isArray(list) && list.length > 0) ? list : DEFAULT_DOC_CATEGORIES;
+}
+
+function openManageCategoriesModal(onDone) {
+  const cats = getDocCategories();
+  openModal(
+    'Направления (папки)',
+    `
+      <p class="modal-text">Управляйте списком разделов для новых документов. Удаление направления не удаляет уже созданные файлы.</p>
+      <div class="picker-list">
+        ${cats.map((c) => `
+          <div class="picker-row">
+            <span><strong>${escapeHtml(c.label)}</strong> <span class="picker-id">${escapeHtml(c.id)}</span></span>
+            <button type="button" class="blk-icon-btn is-del" data-remove-cat="${escapeHtml(c.id)}" title="Убрать направление" aria-label="Убрать">${icon('close', 14)}</button>
+          </div>
+        `).join('')}
+      </div>
+      <form class="picker-custom" id="add-cat-form">
+        <input type="text" name="label" placeholder="Новое направление (например: Диалоги NPC)" required autocomplete="off">
+        <button type="submit" class="btn btn-primary btn-sm">Добавить</button>
+      </form>
+    `,
+    (sheet) => {
+      sheet.querySelectorAll('[data-remove-cat]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-remove-cat');
+          const cur = getDocCategories();
+          if (cur.length <= 1) {
+            showToast('Должно остаться хотя бы одно направление', 'error');
+            return;
+          }
+          const next = cur.filter((c) => c.id !== id);
+          await store.saveSettings({ docCategories: next });
+          openManageCategoriesModal(onDone);
+        });
+      });
+
+      sheet.querySelector('#add-cat-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const label = String(new FormData(e.target).get('label') || '').trim();
+        if (!label) return;
+        const id = `07_${slugifyId(label) || Date.now().toString(36)}`;
+        const cur = getDocCategories();
+        if (cur.some((c) => c.id === id || c.label.toLowerCase() === label.toLowerCase())) {
+          showToast('Такое направление уже есть', 'error');
+          return;
+        }
+        const next = [...cur, { id, label }];
+        await store.saveSettings({ docCategories: next });
+        openManageCategoriesModal(onDone);
+      });
+
+      if (onDone) {
+        sheet.querySelector('[data-close-modal]')?.addEventListener('click', () => onDone(), { once: true });
+      }
+    }
+  );
 }
 
 function renderCustomTabView(customTab) {
@@ -1690,14 +1755,12 @@ function openNewItemModal(kind, defaultGroup = 'Старт') {
         ` : ''}
         ${kind === 'doc' ? `
           <label class="field">
-            <span>Папка</span>
+            <span>Направление (папка)</span>
             <select name="folder">
-              <option value="00_Meta">00_Meta (концепт, правила)</option>
-              <option value="01_World">01_World (лор, локации)</option>
-              <option value="04_Production">04_Production (арт, звук)</option>
-              <option value="99_Archive">99_Archive (архив)</option>
+              ${getDocCategories().map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label)} (${escapeHtml(c.id)})</option>`).join('')}
             </select>
           </label>
+          <button type="button" class="btn btn-sm" id="edit-cats-inline" style="align-self:flex-start">Добавить / убрать направления</button>
         ` : ''}
         <div class="modal-actions">
           <button type="button" class="btn" data-cancel>Отмена</button>
@@ -1717,6 +1780,9 @@ function openNewItemModal(kind, defaultGroup = 'Старт') {
           idInput.dataset.touched = '1';
         });
       }
+      sheet.querySelector('#edit-cats-inline')?.addEventListener('click', () => {
+        openManageCategoriesModal(() => openNewItemModal('doc'));
+      });
       sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
