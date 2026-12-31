@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vn-studio-v15';
+const CACHE_NAME = 'vn-studio-v16';
 const APP_SHELL = [
   './',
   './index.html',
