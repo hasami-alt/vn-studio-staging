@@ -10,7 +10,6 @@ import {
 
 export const IS_STAGING = /staging|preview/i.test(`${location.hostname}${location.pathname}`);
 const DB_NAME = IS_STAGING ? 'vn-studio-staging-db' : 'vn-studio-db';
-const DB_VERSION = 3;
 const FILES_STORE = 'files';
 const META_STORE = 'meta';
 
@@ -44,8 +43,8 @@ export const DEFAULT_SETTINGS = {
 
 function openDB() {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    // Open without forcing a version bump so older open tabs never deadlock on upgrade
+    const req = indexedDB.open(DB_NAME);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(FILES_STORE)) {
@@ -54,35 +53,34 @@ function openDB() {
       if (!db.objectStoreNames.contains(META_STORE)) {
         db.createObjectStore(META_STORE, { keyPath: 'key' });
       }
-      // Remove legacy local snapshots store completely
-      if (db.objectStoreNames.contains('snapshots')) {
-        db.deleteObjectStore('snapshots');
-      }
     };
     req.onblocked = () => {
-      if (settled) return;
-      settled = true;
-      // Another older tab holds v2 open — fall back to opening existing version so the app never hangs blank
-      const fb = indexedDB.open(DB_NAME);
-      fb.onsuccess = () => {
-        const db = fb.result;
-        db.onversionchange = () => db.close();
-        resolve(db);
-      };
-      fb.onerror = () => reject(fb.error || new Error('IndexedDB blocked by another tab'));
+      reject(new Error('Закройте другие старые вкладки VN Studio и обновите страницу.'));
     };
     req.onsuccess = () => {
-      if (settled) return;
-      settled = true;
       const db = req.result;
       db.onversionchange = () => db.close();
+      // Safety check: if a fresh DB somehow lacked required stores, upgrade once
+      if (!db.objectStoreNames.contains(FILES_STORE) || !db.objectStoreNames.contains(META_STORE)) {
+        const nextVer = db.version + 1;
+        db.close();
+        const up = indexedDB.open(DB_NAME, nextVer);
+        up.onupgradeneeded = () => {
+          const udb = up.result;
+          if (!udb.objectStoreNames.contains(FILES_STORE)) udb.createObjectStore(FILES_STORE, { keyPath: 'path' });
+          if (!udb.objectStoreNames.contains(META_STORE)) udb.createObjectStore(META_STORE, { keyPath: 'key' });
+        };
+        up.onblocked = () => reject(new Error('Закройте другие старые вкладки VN Studio и обновите страницу.'));
+        up.onsuccess = () => {
+          up.result.onversionchange = () => up.result.close();
+          resolve(up.result);
+        };
+        up.onerror = () => reject(up.error);
+        return;
+      }
       resolve(db);
     };
-    req.onerror = () => {
-      if (settled) return;
-      settled = true;
-      reject(req.error);
-    };
+    req.onerror = () => reject(req.error);
   });
 }
 
