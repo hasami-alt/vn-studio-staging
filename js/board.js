@@ -359,9 +359,11 @@ export function renderBranchBoard(container, branchName, graph, getFile, callbac
       scheduleArrows();
     };
     const scheduleSave = () => {
-      if (saveEl) saveEl.textContent = '...';
+      if (saveEl) saveEl.textContent = 'не сохр.';
       if (saveTimer) clearTimeout(saveTimer);
-      saveTimer = setTimeout(commitCardSave, 260);
+      const tail = (bodyInput.value || '').slice(-1);
+      const delay = /[\s.,!?;:\n]/.test(tail) ? 140 : 450;
+      saveTimer = setTimeout(commitCardSave, delay);
     };
     const flushCardOnHide = () => {
       if (saveTimer) commitCardSave();
