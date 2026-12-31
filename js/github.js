@@ -1,0 +1,302 @@
+// GitHub REST API client for serverless Markdown storage, sync, conflicts, and commit history.
+
+const API_BASE = 'https://api.github.com';
+
+function encodeBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function decodeBase64Utf8(b64) {
+  const clean = String(b64 || '').replace(/\s+/g, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function encodePath(path) {
+  return path.split('/').map(encodeURIComponent).join('/');
+}
+
+async function ghFetch(settings, endpoint, options = {}) {
+  const url = `${API_BASE}${endpoint}`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${settings.token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...(options.headers || {})
+  };
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    cache: 'no-store'
+  });
+  return res;
+}
+
+export async function testConnection(settings) {
+  if (!settings.owner || !settings.repo || !settings.token) {
+    throw new Error('Заполните владельца, репозиторий и токен.');
+  }
+  const res = await ghFetch(settings, `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}`);
+  if (res.status === 401) throw new Error('Неверный токен или истёк срок действия.');
+  if (res.status === 404) throw new Error('Репозиторий не найден или у токена нет доступа.');
+  if (!res.ok) throw new Error(`Ошибка GitHub: ${res.status}`);
+  const repo = await res.json();
+  return {
+    fullName: repo.full_name,
+    defaultBranch: repo.default_branch,
+    private: repo.private
+  };
+}
+
+export async function fetchRepoTree(settings) {
+  const branch = encodeURIComponent(settings.branch || 'main');
+  const res = await ghFetch(
+    settings,
+    `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/git/trees/${branch}?recursive=1`
+  );
+  if (res.status === 409) {
+    // Empty repository
+    return [];
+  }
+  if (res.status === 404) {
+    throw new Error(`Ветка "${settings.branch || 'main'}" не найдена.`);
+  }
+  if (!res.ok) {
+    throw new Error(`Не удалось получить список файлов (${res.status})`);
+  }
+  const data = await res.json();
+  return (data.tree || []).filter(
+    (item) => item.type === 'blob' && item.path.toLowerCase().endsWith('.md')
+  );
+}
+
+export async function fetchFileContent(settings, path, ref) {
+  const q = ref ? `?ref=${encodeURIComponent(ref)}` : `?ref=${encodeURIComponent(settings.branch || 'main')}`;
+  const res = await ghFetch(
+    settings,
+    `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/contents/${encodePath(path)}${q}`
+  );
+  if (!res.ok) {
+    throw new Error(`Не удалось загрузить ${path} (${res.status})`);
+  }
+  const data = await res.json();
+  return {
+    path: data.path,
+    sha: data.sha,
+    content: decodeBase64Utf8(data.content)
+  };
+}
+
+export async function pushFile(settings, file, message) {
+  const authorSuffix = settings.authorName ? ` (${settings.authorName})` : '';
+  const body = {
+    message: message || `${file.baseSha ? 'Update' : 'Create'} ${file.path}${authorSuffix}`,
+    content: encodeBase64Utf8(file.content),
+    branch: settings.branch || 'main'
+  };
+  if (file.baseSha) body.sha = file.baseSha;
+
+  const res = await ghFetch(
+    settings,
+    `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/contents/${encodePath(file.path)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }
+  );
+
+  if (res.status === 409 || res.status === 422) {
+    // Another collaborator updated or created this file
+    const remote = await fetchFileContent(settings, file.path).catch(() => null);
+    const err = new Error('conflict');
+    err.code = 'CONFLICT';
+    err.remote = remote;
+    throw err;
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Ошибка сохранения ${file.path}: ${res.status} ${errText}`);
+  }
+  const data = await res.json();
+  return {
+    sha: data.content.sha,
+    commitSha: data.commit.sha
+  };
+}
+
+export async function deleteRemoteFile(settings, file) {
+  const authorSuffix = settings.authorName ? ` (${settings.authorName})` : '';
+  const body = {
+    message: `Delete ${file.path}${authorSuffix}`,
+    sha: file.baseSha,
+    branch: settings.branch || 'main'
+  };
+  const res = await ghFetch(
+    settings,
+    `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/contents/${encodePath(file.path)}`,
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }
+  );
+  if (res.status === 404) return true;
+  if (!res.ok) throw new Error(`Не удалось удалить ${file.path} (${res.status})`);
+  return true;
+}
+
+export async function fetchFileHistory(settings, path, perPage = 25) {
+  const branch = encodeURIComponent(settings.branch || 'main');
+  const res = await ghFetch(
+    settings,
+    `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/commits?path=${encodeURIComponent(path)}&sha=${branch}&per_page=${perPage}`
+  );
+  if (!res.ok) throw new Error(`Не удалось загрузить историю (${res.status})`);
+  const commits = await res.json();
+  return commits.map((c) => ({
+    sha: c.sha,
+    shortSha: c.sha.slice(0, 7),
+    message: c.commit.message,
+    author: c.commit.author?.name || c.author?.login || 'Автор',
+    date: c.commit.author?.date || ''
+  }));
+}
+
+export async function syncWithGitHub(store, options = {}) {
+  const settings = store.settings;
+  if (!store.isGitHubConfigured()) {
+    return { status: 'unconfigured', pushed: 0, pulled: 0, conflicts: 0 };
+  }
+  if (!navigator.onLine) {
+    return { status: 'offline', pushed: 0, pulled: 0, conflicts: 0 };
+  }
+
+  let pushed = 0;
+  let pulled = 0;
+  let conflicts = 0;
+
+  // 1. Push dirty / deleted local files first
+  const appendOnly = settings.appendOnlyBackup !== false;
+  const dirty = store.getDirtyFiles();
+  for (const file of dirty) {
+    if (file.conflict && !options.forceResolve) continue;
+    try {
+      if (file.deleted) {
+        if (appendOnly) {
+          // Append-only backup mode: NEVER delete from the private backup repo.
+          // Preserve a copy inside 99_Archive/ so history stays strictly intact.
+          if (file.baseSha) {
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            const baseName = file.path.split('/').pop();
+            const archivePath = `99_Archive/${stamp}_${baseName}`;
+            await pushFile(
+              settings,
+              { path: archivePath, content: file.content, baseSha: null },
+              `Archive ${file.path} -> ${archivePath}${settings.authorName ? ` (${settings.authorName})` : ''}`
+            );
+          }
+          await store.removeFileRecord(file.path);
+          pushed++;
+        } else {
+          if (file.baseSha) {
+            await deleteRemoteFile(settings, file);
+          }
+          await store.removeFileRecord(file.path);
+          pushed++;
+        }
+      } else {
+        const res = await pushFile(settings, file);
+        await store.putFileRecord({
+          ...file,
+          baseSha: res.sha,
+          dirty: false,
+          isNew: false,
+          conflict: null,
+          lastSyncedAt: Date.now()
+        });
+        pushed++;
+      }
+    } catch (err) {
+      if (err.code === 'CONFLICT') {
+        conflicts++;
+        await store.putFileRecord({
+          ...file,
+          conflict: err.remote ? { content: err.remote.content, sha: err.remote.sha, detectedAt: Date.now() } : { content: '', sha: null, detectedAt: Date.now() }
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  // 2. Fetch remote tree and pull new/changed files
+  const remoteTree = await fetchRepoTree(settings);
+  const remoteMap = new Map(remoteTree.map((item) => [item.path, item.sha]));
+
+  for (const item of remoteTree) {
+    const local = store.getFile(item.path);
+    if (!local) {
+      const fetched = await fetchFileContent(settings, item.path);
+      await store.putFileRecord({
+        path: item.path,
+        content: fetched.content,
+        baseSha: fetched.sha,
+        dirty: false,
+        isNew: false,
+        deleted: false,
+        conflict: null,
+        updatedAt: Date.now(),
+        lastSyncedAt: Date.now()
+      });
+      pulled++;
+    } else if (local.baseSha !== item.sha) {
+      if (!local.dirty) {
+        const fetched = await fetchFileContent(settings, item.path);
+        await store.putFileRecord({
+          ...local,
+          content: fetched.content,
+          baseSha: fetched.sha,
+          conflict: null,
+          updatedAt: Date.now(),
+          lastSyncedAt: Date.now()
+        });
+        pulled++;
+      } else if (!local.conflict) {
+        const fetched = await fetchFileContent(settings, item.path);
+        if (fetched.content === local.content) {
+          await store.putFileRecord({
+            ...local,
+            baseSha: fetched.sha,
+            dirty: false,
+            lastSyncedAt: Date.now()
+          });
+        } else {
+          conflicts++;
+          await store.putFileRecord({
+            ...local,
+            conflict: { content: fetched.content, sha: fetched.sha, detectedAt: Date.now() }
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Remove clean local files that were deleted remotely (snapshot first so nothing is lost)
+  for (const local of store.getFilesList(false)) {
+    if (local.baseSha && !local.dirty && !remoteMap.has(local.path)) {
+      await store.addSnapshot(local.path, local.content, 'remote', 'remote_removed').catch(() => {});
+      await store.removeFileRecord(local.path);
+    }
+  }
+
+  await store.saveSettings({ lastSyncAt: Date.now() });
+  return { status: conflicts > 0 ? 'conflict' : 'ok', pushed, pulled, conflicts };
+}
