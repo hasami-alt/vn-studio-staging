@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vn-studio-v10';
+const CACHE_NAME = 'vn-studio-v11';
 const APP_SHELL = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const APP_SHELL = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './js/app.js',
+  './js/blocks.js',
   './js/board.js',
   './js/crypto.js',
   './js/player.js',
