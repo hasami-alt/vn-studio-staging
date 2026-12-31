@@ -1356,6 +1356,68 @@ code {
     color: var(--accent);
   }
 
+  .nav-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .nav-row .nav-btn {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .nav-del-btn {
+    position: absolute;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .nav-row:hover .nav-del-btn,
+  .nav-del-btn:focus-visible {
+    opacity: 0.75;
+  }
+
+  .nav-del-btn:hover {
+    opacity: 1;
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .nav-add-subtle {
+    margin-top: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    opacity: 0.42;
+    transition: opacity 160ms ease, background-color 160ms ease, color 160ms ease;
+  }
+
+  .nav-add-subtle:hover,
+  .nav-add-subtle:focus-visible {
+    opacity: 1;
+    background: var(--surface-subtle);
+    color: var(--text);
+  }
+
   .sidebar-bottom {
     border-top: 1px solid var(--border);
     padding-top: 10px;
