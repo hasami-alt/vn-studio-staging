@@ -1,7 +1,8 @@
 // Obsidian-style attachment helpers: images, audio, video, PDF, and arbitrary files.
 // Stored cleanly under assets/ in IndexedDB & synced as binary files to the private backup repo.
 
-export const MAX_ASSET_BYTES = 15 * 1024 * 1024; // 15 MB per file
+export const MAX_ASSET_BYTES = 100 * 1024 * 1024; // 100 MB (GitHub hard limit without LFS)
+export const GITHUB_WARN_BYTES = 70 * 1024 * 1024; // >70 MB may hit base64 REST payload limit
 
 export function isAssetPath(path = '') {
   return String(path).startsWith('assets/');
