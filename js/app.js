@@ -12,12 +12,15 @@ import { isStrongPassword } from './crypto.js';
 import {
   GITHUB_WARN_BYTES,
   MAX_ASSET_BYTES,
+  dataUrlToBlobUrl,
+  decodeTextDataUrl,
   formatBytes,
   getAssetTypeLabel,
   guessMimeFromName,
   isAudioMime,
   isImageMime,
   isPdfMime,
+  isTextMime,
   isVideoMime,
   readFileAsDataUrl,
   sanitizeFileName
@@ -188,6 +191,7 @@ function renderNav() {
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     btn.addEventListener('click', () => {
       destroyBoard();
+      appState.activeEditorHandle?.destroy?.();
       appState.activeFilePath = null;
       appState.activeBranch = null;
       appState.activeEditorHandle = null;
@@ -213,6 +217,7 @@ function renderNav() {
         async () => {
           const next = (store.settings.customTabs || []).filter((t) => t.id !== id);
           await store.saveSettings({ customTabs: next });
+          scheduleAutoPush();
           if (appState.tab === `custom:${id}`) appState.tab = 'docs';
           render();
         }
@@ -292,6 +297,7 @@ function renderTopbar() {
   elTopbar.querySelector('[data-open-profiles]')?.addEventListener('click', openProfileSwitcherModal);
 
   elTopbar.querySelector('[data-go-back]')?.addEventListener('click', () => {
+    appState.activeEditorHandle?.destroy?.();
     appState.activeFilePath = null;
     appState.activeEditorHandle = null;
     render();
@@ -401,7 +407,10 @@ function renderSearchResults() {
     return;
   }
   const matches = store.getFilesList().filter((f) => {
-    return f.path.toLowerCase().includes(q) || f.content.toLowerCase().includes(q);
+    if (f.isBinary || getCategory(f.path) === 'asset') {
+      return (f.name || '').toLowerCase().includes(q) || f.path.toLowerCase().includes(q);
+    }
+    return f.path.toLowerCase().includes(q) || (f.content || '').toLowerCase().includes(q);
   });
   if (matches.length === 0) {
     elWorkspace.innerHTML = `<div class="empty-state"><p>Ничего не найдено по запросу «${escapeHtml(appState.searchQuery)}».</p></div>`;
@@ -409,6 +418,19 @@ function renderSearchResults() {
   }
 
   const rows = matches.map((f) => {
+    if (f.isBinary || getCategory(f.path) === 'asset') {
+      const name = f.name || f.path.split('/').pop();
+      const mime = f.mime || guessMimeFromName(name);
+      return `
+        <button type="button" class="list-row" data-open-asset="${escapeHtml(f.path)}">
+          <div class="row-main">
+            <div class="row-title">${escapeHtml(name)}</div>
+            <div class="row-sub">${escapeHtml(getAssetTypeLabel(mime, name))} · ${escapeHtml(formatBytes(f.size || 0))}</div>
+          </div>
+          <div class="row-meta">assets</div>
+        </button>
+      `;
+    }
     const { meta, body } = parseDocument(f.content, f.path);
     const title = meta.title || meta.name || f.path.split('/').pop();
     const idx = body.toLowerCase().indexOf(q);
@@ -429,6 +451,9 @@ function renderSearchResults() {
   elWorkspace.innerHTML = `<div class="list-container">${rows}</div>`;
   elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
     btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
+  });
+  elWorkspace.querySelectorAll('[data-open-asset]').forEach((btn) => {
+    btn.addEventListener('click', () => openAssetViewer(btn.getAttribute('data-open-asset')));
   });
 }
 
@@ -730,7 +755,7 @@ function pickAndUploadFiles(onUploaded) {
   const input = document.createElement('input');
   input.type = 'file';
   input.multiple = true;
-  input.accept = 'image/*,audio/*,video/*,.pdf,.txt,.json,.csv,.doc,.docx,.zip';
+  input.accept = 'image/*,audio/*,video/*,.pdf,.doc,.docx,.odt,.rtf,.xls,.xlsx,.ods,.ppt,.pptx,.odp,.txt,.md,.json,.csv,.zip,.rar,.7z';
   input.addEventListener('change', async () => {
     const chosen = Array.from(input.files || []);
     if (!chosen.length) return;
@@ -792,6 +817,7 @@ function openAssetViewer(assetPath) {
   const typeLabel = getAssetTypeLabel(mime, name);
 
   let previewHtml;
+  let revokeBlobUrl = null;
   if (isImageMime(mime, name)) {
     previewHtml = `<div class="asset-viewer-media is-image"><img src="${escapeHtml(asset.dataUrl || '')}" alt="${escapeHtml(name)}"></div>`;
   } else if (isAudioMime(mime, name)) {
@@ -804,12 +830,23 @@ function openAssetViewer(assetPath) {
   } else if (isVideoMime(mime, name)) {
     previewHtml = `<div class="asset-viewer-media is-video"><video controls src="${escapeHtml(asset.dataUrl || '')}"></video></div>`;
   } else if (isPdfMime(mime, name)) {
-    previewHtml = `<div class="asset-viewer-media is-pdf"><iframe src="${escapeHtml(asset.dataUrl || '')}" title="${escapeHtml(name)}"></iframe></div>`;
+    let pdfSrc = asset.dataUrl || '';
+    try {
+      revokeBlobUrl = dataUrlToBlobUrl(asset.dataUrl || '', 'application/pdf');
+      pdfSrc = revokeBlobUrl;
+    } catch {
+      revokeBlobUrl = null;
+    }
+    previewHtml = `<div class="asset-viewer-media is-pdf"><iframe src="${escapeHtml(pdfSrc)}" title="${escapeHtml(name)}"></iframe></div>`;
+  } else if (isTextMime(mime, name)) {
+    const textContent = decodeTextDataUrl(asset.dataUrl || '');
+    previewHtml = `<div class="asset-viewer-media is-text"><pre class="asset-text-preview">${escapeHtml(textContent || '(Пустой файл)')}</pre></div>`;
   } else {
     previewHtml = `
       <div class="asset-viewer-media is-generic">
-        <p>${escapeHtml(typeLabel)} · ${escapeHtml(formatBytes(asset.size || 0))}</p>
-        <p><code>${escapeHtml(mime)}</code></p>
+        <p><strong>${escapeHtml(typeLabel)}</strong> · ${escapeHtml(formatBytes(asset.size || 0))}</p>
+        <p>${escapeHtml(name)}</p>
+        <p>Встроенный просмотр недоступен — нажмите «Скачать», чтобы открыть файл локально.</p>
       </div>
     `;
   }
@@ -859,7 +896,8 @@ function openAssetViewer(assetPath) {
         );
       });
     },
-    true
+    true,
+    revokeBlobUrl ? () => URL.revokeObjectURL(revokeBlobUrl) : null
   );
 }
 
@@ -923,6 +961,16 @@ function renderDocsList() {
     </section>
   `).join('');
 
+  const customTabs = Array.isArray(store.settings.customTabs) ? store.settings.customTabs : [];
+  const mobileCustomTabsHtml = `
+    <div class="mobile-custom-tabs" role="tablist" aria-label="Свои разделы">
+      ${customTabs.map((t) => `
+        <button type="button" class="filter-item" data-open-custom-tab="${escapeHtml(t.id)}">${escapeHtml(t.label)}</button>
+      `).join('')}
+      <button type="button" class="filter-item is-add" data-add-custom-tab-mobile>+ Раздел</button>
+    </div>
+  `;
+
   elWorkspace.innerHTML = `
     <div class="list-container">
       <div class="workspace-summary">
@@ -933,11 +981,19 @@ function renderDocsList() {
           <button type="button" class="btn btn-primary btn-sm" data-new-item="doc">${icon('plus', 16)}<span>Документ</span></button>
         </div>
       </div>
+      ${mobileCustomTabsHtml}
       ${assetsHtml}
-      ${sectionsHtml || (!assetsHtml ? '<div class="empty-state"><p>Создайте документ или загрузите фото, аудио и другие файлы.</p></div>' : '')}
+      ${sectionsHtml || (!assetsHtml ? '<div class="empty-state"><p>Создайте документ или загрузите Word, PDF, фото, аудио и другие файлы.</p></div>' : '')}
     </div>
   `;
 
+  elWorkspace.querySelectorAll('[data-open-custom-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.tab = `custom:${btn.getAttribute('data-open-custom-tab')}`;
+      render();
+    });
+  });
+  elWorkspace.querySelector('[data-add-custom-tab-mobile]')?.addEventListener('click', openAddCustomTabModal);
   elWorkspace.querySelectorAll('[data-open-file]').forEach((btn) => {
     btn.addEventListener('click', () => openFile(btn.getAttribute('data-open-file')));
   });
@@ -984,6 +1040,7 @@ function openManageCategoriesModal(onDone) {
           }
           const next = cur.filter((c) => c.id !== id);
           await store.saveSettings({ docCategories: next });
+          scheduleAutoPush();
           openManageCategoriesModal(onDone);
         });
       });
@@ -1000,6 +1057,7 @@ function openManageCategoriesModal(onDone) {
         }
         const next = [...cur, { id, label }];
         await store.saveSettings({ docCategories: next });
+        scheduleAutoPush();
         openManageCategoriesModal(onDone);
       });
 
@@ -1106,6 +1164,7 @@ function openAddCustomTabModal() {
         }
         const nextTabs = [...existing, { id, label, folder }];
         await store.saveSettings({ customTabs: nextTabs });
+        scheduleAutoPush();
         closeModal();
         appState.tab = `custom:${id}`;
         render();
@@ -1220,6 +1279,7 @@ function renderWorkspace() {
     if (!file) {
       appState.activeFilePath = null;
     } else {
+      appState.activeEditorHandle?.destroy?.();
       appState.activeEditorHandle = renderEditorView(elWorkspace, file, {
         onTitleChange: (nextTitle) => {
           const t = document.getElementById('topbar-title');
@@ -1283,6 +1343,16 @@ function renderWorkspace() {
         },
         onResolveConflict: (f) => openConflictModal(f),
         onPlayScene: (sceneId) => launchPlaytest(sceneId),
+        onUndoToast: () => showToast('Действие отменено'),
+        onConfirmDeleteBlock: (preview, onConfirm) => {
+          openConfirmModal(
+            'Удалить блок из сцены?',
+            `${preview}\n\nВы всегда сможете вернуть его кнопкой отмены (↩).`,
+            'Удалить',
+            onConfirm,
+            true
+          );
+        },
         onPickCharacter: (onPick) => openCharacterPickerModal(onPick),
         onPickSceneTarget: (onPick) => openScenePickerModal(onPick),
         getCharacters: () => getAllCharacters(),
@@ -1325,6 +1395,8 @@ function render() {
   if (!store.settings.activeProfile) {
     // Hard gate: hide & empty workspace DOM so bypassing overlay in DevTools reveals nothing
     destroyBoard();
+    appState.activeEditorHandle?.destroy?.();
+    appState.activeEditorHandle = null;
     elApp.hidden = true;
     elSidebar.innerHTML = '';
     elTopbar.innerHTML = '';
@@ -1525,6 +1597,8 @@ function openChangePasswordModal(profileId) {
 }
 
 function openFile(path) {
+  appState.activeEditorHandle?.destroy?.();
+  appState.activeEditorHandle = null;
   appState.activeFilePath = path;
   appState.searchOpen = false;
   render();
@@ -1565,6 +1639,16 @@ function scheduleAutoPush() {
   }, 1500);
 }
 
+async function flushPending() {
+  if (saveDebounceTimer) {
+    clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
+  }
+  if (pendingSaveTask) {
+    await pendingSaveTask();
+  }
+}
+
 async function triggerSync(manual = false) {
   if (appState.syncState === 'syncing') return;
   if (!store.isGitHubConfigured()) {
@@ -1577,13 +1661,15 @@ async function triggerSync(manual = false) {
     return;
   }
 
+  await flushPending();
+
   appState.syncState = 'syncing';
   appState.syncError = '';
   renderTopbar();
 
   try {
     const res = await syncWithGitHub(store);
-    appState.syncState = res.status === 'conflict' ? 'idle' : 'idle';
+    appState.syncState = 'idle';
     if (manual) {
       if (res.conflicts > 0) showToast(`Обнаружены конфликты: ${res.conflicts}`, 'error');
       else if (res.pushed || res.pulled) showToast(`Готово: отправлено ${res.pushed}, получено ${res.pulled}`);
@@ -1593,8 +1679,9 @@ async function triggerSync(manual = false) {
       const f = store.getFile(appState.activeFilePath);
       if (f && !f.dirty) appState.activeEditorHandle.updateSaveLabel('Сохранено в GitHub');
     }
+    if (res.pulled > 0) renderNav();
     renderTopbar();
-    if (!appState.activeFilePath) renderWorkspace();
+    if (!appState.activeFilePath && (res.pulled > 0 || manual)) renderWorkspace();
   } catch (err) {
     appState.syncState = 'error';
     appState.syncError = err.message || 'Ошибка синхронизации';
@@ -1605,12 +1692,23 @@ async function triggerSync(manual = false) {
 
 // ---------- Modals ----------
 
+let modalCleanup = null;
+
 function closeModal() {
+  if (modalCleanup) {
+    try { modalCleanup(); } catch {}
+    modalCleanup = null;
+  }
   elModalRoot.hidden = true;
   elModalRoot.innerHTML = '';
 }
 
-function openModal(title, bodyHtml, onMount, wide = false) {
+function openModal(title, bodyHtml, onMount, wide = false, onClose = null) {
+  if (modalCleanup) {
+    try { modalCleanup(); } catch {}
+    modalCleanup = null;
+  }
+  modalCleanup = onClose;
   elModalRoot.innerHTML = `
     <div class="modal-backdrop" data-close-modal>
       <div class="modal-sheet ${wide ? 'is-wide' : ''}" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
@@ -2231,6 +2329,9 @@ function openSettingsModal() {
     `
       <form class="form-stack" id="settings-form">
         <div class="settings-section-title">Приватное хранилище (профиль: ${escapeHtml(s.activeProfile)} · GitHub: ${escapeHtml(curProfile?.githubUser || '')})</div>
+        <p class="settings-footnote">${store.isGitHubConfigured()
+          ? `Подключено к <code>${escapeHtml(s.owner)}/${escapeHtml(s.repo)}</code>`
+          : 'Токен не задан — пока сохраняется только на устройстве.'}</p>
         <div class="form-row-2">
           <label class="field">
             <span>Владелец репозитория</span>
@@ -2245,6 +2346,7 @@ function openSettingsModal() {
           <span>Личный Fine-grained Token для ${escapeHtml(curProfile?.githubUser || '')} (доступ ТОЛЬКО к vn-studio-backup: Contents Read & Write)</span>
           <input type="password" name="token" value="${escapeHtml(store.activeToken)}" placeholder="github_pat_..." autocomplete="off">
         </label>
+        <a class="settings-link" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Создать Fine-grained токен на GitHub ↗</a>
         <p class="settings-footnote">Токен шифруется в браузере (AES-GCM 256) ключом из вашего пароля и расшифровывается только после входа.</p>
         <label class="check-field">
           <input type="checkbox" name="appendOnlyBackup" ${s.appendOnlyBackup !== false ? 'checked' : ''}>
@@ -2415,22 +2517,12 @@ async function boot() {
   }
 
   // Flush any pending keystroke save immediately when closing tab, locking phone, or switching app
-  const flushPending = () => {
-    if (saveDebounceTimer) {
-      clearTimeout(saveDebounceTimer);
-      saveDebounceTimer = null;
-    }
-    if (pendingSaveTask) {
-      pendingSaveTask();
-    }
-  };
-
-  window.addEventListener('pagehide', flushPending);
-  window.addEventListener('beforeunload', flushPending);
+  window.addEventListener('pagehide', () => { flushPending(); });
+  window.addEventListener('beforeunload', () => { flushPending(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       flushPending();
-    } else if (document.visibilityState === 'visible' && store.isGitHubConfigured() && navigator.onLine && store.getDirtyFiles().length > 0) {
+    } else if (document.visibilityState === 'visible' && store.isGitHubConfigured() && store.settings.autoSync && navigator.onLine) {
       triggerSync(false);
     }
   });
@@ -2441,13 +2533,13 @@ async function boot() {
   });
   window.addEventListener('offline', () => renderTopbar());
 
-  // Periodic background retry for any unsaved offline edits
+  // Periodic background sync (push & auto-pull collaborator changes without interrupting typing)
   if (retryInterval) clearInterval(retryInterval);
   retryInterval = setInterval(() => {
-    if (store.isGitHubConfigured() && store.settings.autoSync && navigator.onLine && store.getDirtyFiles().length > 0) {
+    if (store.isGitHubConfigured() && store.settings.autoSync && navigator.onLine && document.visibilityState === 'visible') {
       triggerSync(false);
     }
-  }, 30000);
+  }, 25000);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !elModalRoot.hidden) {
