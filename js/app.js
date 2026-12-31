@@ -1344,6 +1344,7 @@ function renderWorkspace() {
         onResolveConflict: (f) => openConflictModal(f),
         onPlayScene: (sceneId) => launchPlaytest(sceneId),
         onUndoToast: () => showToast('Действие отменено'),
+        onRedoToast: () => showToast('Действие повторено'),
         onConfirmDeleteBlock: (preview, onConfirm) => {
           openConfirmModal(
             'Удалить блок из сцены?',
