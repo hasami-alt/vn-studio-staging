@@ -770,6 +770,28 @@ code {
 .inline-alert.is-conflict {
   background: var(--danger-soft);
   color: var(--danger);
+  flex-wrap: wrap;
+}
+
+.inline-alert.is-presence {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.inline-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.presence-pill {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  white-space: nowrap;
 }
 
 .meta-drawer {
@@ -992,9 +1014,41 @@ code {
   font-size: var(--text-sm);
 }
 
-.field > span {
+.field > span,
+.field > label {
   color: var(--text-muted);
   font-weight: 500;
+}
+
+.pw-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.pw-input-wrap input {
+  width: 100%;
+  padding-right: 44px;
+}
+
+.pw-toggle-btn {
+  position: absolute;
+  right: 4px;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pw-toggle-btn:hover,
+.pw-toggle-btn:active {
+  background: var(--surface-subtle);
+  color: var(--text);
 }
 
 .field input, .field select, .picker-custom input {
@@ -2256,14 +2310,18 @@ code {
   z-index: 100;
   background: var(--bg);
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: 20px;
+  padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .pg-card {
   width: 100%;
   max-width: 400px;
+  margin: auto 0;
+  flex-shrink: 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;

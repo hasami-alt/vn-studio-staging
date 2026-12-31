@@ -6,7 +6,8 @@ import {
   pushFile,
   syncAuthHashes,
   syncWithGitHub,
-  testConnection
+  testConnection,
+  updatePresence
 } from './github.js';
 import { isStrongPassword } from './crypto.js';
 import {
@@ -71,9 +72,21 @@ let pushTimer = null;
 let saveDebounceTimer = null;
 let pendingSaveTask = null;
 let retryInterval = null;
+let presenceTimer = null;
+let lastPresencePath = null;
+let lastPresenceSentAt = 0;
 let toastTimer = null;
 let graphInstance = null;
 let boardHandle = null;
+
+function publishPresence(path = '', title = '', force = false) {
+  if (!store.isGitHubConfigured() || !navigator.onLine || !store.settings.activeProfile) return;
+  const now = Date.now();
+  if (!force && path === lastPresencePath && now - lastPresenceSentAt < 60000) return;
+  lastPresencePath = path;
+  lastPresenceSentAt = now;
+  updatePresence(store, path, title).catch(() => {});
+}
 
 const elApp = document.getElementById('app');
 const elSidebar = document.getElementById('sidebar');
@@ -195,6 +208,7 @@ function renderNav() {
       appState.activeFilePath = null;
       appState.activeBranch = null;
       appState.activeEditorHandle = null;
+      publishPresence('', '', true);
       appState.tab = btn.getAttribute('data-nav');
       appState.searchOpen = false;
       appState.searchQuery = '';
@@ -300,6 +314,7 @@ function renderTopbar() {
     appState.activeEditorHandle?.destroy?.();
     appState.activeFilePath = null;
     appState.activeEditorHandle = null;
+    publishPresence('', '', true);
     render();
   });
 
@@ -505,6 +520,8 @@ function renderScenesList() {
       <div class="list-rows">
         ${nodes.map((n) => {
           const flags = [];
+          const others = store.getOtherEditorsForPath(n.path);
+          if (others.length) flags.push(`работает: ${others.join(', ')}`);
           if (n.entry) flags.push('Старт');
           if (n.ending) flags.push('Финал');
           if (n.isDeadEnd) flags.push('Тупик');
@@ -664,6 +681,8 @@ function renderBranchView() {
   boardHandle = renderBranchBoard(contentEl, branchName, graph, (p) => store.getFile(p), {
     focusCardId: appState.focusCardId,
     activeProfile: store.settings.activeProfile,
+    getOtherEditors: (p) => store.getOtherEditorsForPath(p),
+    onFocusCard: (p, title) => publishPresence(p, title),
     onSaveCard: async (path, nextRaw) => {
       await store.saveLocalEdit(path, nextRaw);
       renderTopbar();
@@ -709,7 +728,8 @@ function renderCharactersList() {
   const rows = files.map((f) => {
     const { meta, body } = parseDocument(f.content, f.path);
     const name = meta.name || meta.title || f.path.split('/').pop().replace(/\.md$/i, '');
-    const sub = [meta.role || 'Персонаж', STATUS_LABELS[meta.status] || meta.status || ''].filter(Boolean).join(' · ');
+    const others = store.getOtherEditorsForPath(f.path);
+    const sub = [meta.role || 'Персонаж', STATUS_LABELS[meta.status] || meta.status || '', others.length ? `работает: ${others.join(', ')}` : ''].filter(Boolean).join(' · ');
     return `
       <button type="button" class="list-row ${f.conflict ? 'is-conflict' : ''}" data-open-file="${escapeHtml(f.path)}">
         <div class="row-avatar">${escapeHtml(String(name).slice(0, 1).toUpperCase())}</div>
@@ -948,15 +968,18 @@ function renderDocsList() {
         <span>${items.length}</span>
       </div>
       <div class="list-rows">
-        ${items.map(({ file, meta }) => `
+        ${items.map(({ file, meta }) => {
+          const others = store.getOtherEditorsForPath(file.path);
+          return `
           <button type="button" class="list-row ${file.conflict ? 'is-conflict' : ''}" data-open-file="${escapeHtml(file.path)}">
             <div class="row-main">
               <div class="row-title">${escapeHtml(meta.title || file.path.split('/').pop())}</div>
-              <div class="row-sub">${escapeHtml(file.path)}</div>
+              <div class="row-sub">${escapeHtml(file.path)}${others.length ? ` · работает: ${escapeHtml(others.join(', '))}` : ''}</div>
             </div>
             <div class="row-meta">${file.dirty ? 'не сохр.' : `${countWords(file.content)} сл.`}</div>
           </button>
-        `).join('')}
+        `;
+        }).join('')}
       </div>
     </section>
   `).join('');
@@ -1281,6 +1304,8 @@ function renderWorkspace() {
     } else {
       appState.activeEditorHandle?.destroy?.();
       appState.activeEditorHandle = renderEditorView(elWorkspace, file, {
+        otherEditors: store.getOtherEditorsForPath(file.path),
+        isOnlineSync: store.isGitHubConfigured() && navigator.onLine,
         onTitleChange: (nextTitle) => {
           const t = document.getElementById('topbar-title');
           if (t) t.textContent = nextTitle;
@@ -1342,6 +1367,11 @@ function renderWorkspace() {
           );
         },
         onResolveConflict: (f) => openConflictModal(f),
+        onOpenConflictCopy: (copyPath) => openFile(copyPath),
+        onDismissConflict: async (f) => {
+          await store.putFileRecord({ ...f, conflict: null });
+          render();
+        },
         onPlayScene: (sceneId) => launchPlaytest(sceneId),
         onUndoToast: () => showToast('Действие отменено'),
         onRedoToast: () => showToast('Действие повторено'),
@@ -1467,16 +1497,33 @@ function renderProfileGate(selectedId = null, mode = 'pick', errorText = '') {
       <h1>Введите пароль</h1>
       <p class="pg-sub">Профиль ${escapeHtml(profile.label)} · GitHub: <code>${escapeHtml(profile.githubUser)}</code></p>
       <form class="form-stack" id="pg-form">
-        <label class="field">
-          <span>Пароль</span>
-          <input type="password" name="password" required autofocus autocomplete="current-password" placeholder="Пароль">
-        </label>
+        <div class="field">
+          <label for="pg-password">Пароль</label>
+          <div class="pw-input-wrap">
+            <input id="pg-password" type="password" name="password" required autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="Введите пароль">
+            <button type="button" class="pw-toggle-btn" id="pg-toggle-pw" aria-label="Показать пароль" aria-pressed="false">${icon('eye', 18)}</button>
+          </div>
+        </div>
         ${errorText ? `<div class="pg-error">${escapeHtml(errorText)}</div>` : ''}
         <button type="submit" class="btn btn-primary pg-submit" id="pg-submit-btn">Войти</button>
       </form>
-      <p class="pg-note">После входа в этом браузере пароль повторно не спрашивается. GitHub-токен профиля расшифровывается только после верного пароля.</p>
+      <p class="pg-note">На новом устройстве до подключения ключа действует начальный пароль. Нажмите на значок глаза, чтобы проверить раскладку и символы. После входа пароль в этом браузере не спрашивается.</p>
     </div>
   `;
+
+  const pwInput = gate.querySelector('#pg-password');
+  const toggleBtn = gate.querySelector('#pg-toggle-pw');
+  if (window.matchMedia('(hover: hover)').matches) {
+    pwInput?.focus();
+  }
+  toggleBtn?.addEventListener('click', () => {
+    const show = pwInput.type === 'password';
+    pwInput.type = show ? 'text' : 'password';
+    toggleBtn.innerHTML = icon(show ? 'eyeOff' : 'eye', 18);
+    toggleBtn.setAttribute('aria-pressed', String(show));
+    toggleBtn.setAttribute('aria-label', show ? 'Скрыть пароль' : 'Показать пароль');
+    pwInput.focus();
+  });
 
   gate.querySelector('[data-pg-back]').addEventListener('click', () => renderProfileGate(null, 'pick'));
   gate.querySelector('#pg-form').addEventListener('submit', async (e) => {
@@ -1486,16 +1533,24 @@ function renderProfileGate(selectedId = null, mode = 'pick', errorText = '') {
     submitBtn.textContent = 'Проверка...';
     const fd = new FormData(e.target);
     const pw = String(fd.get('password') || '');
-    const res = await store.authenticateAndSelectProfile(selectedId, pw);
-    if (!res.ok) {
-      renderProfileGate(selectedId, 'login', res.error);
-      return;
-    }
-    gate.remove();
-    render();
-    showToast(`Вы вошли как ${selectedId}`);
-    if (store.isGitHubConfigured() && navigator.onLine) {
-      triggerSync(false);
+    try {
+      const res = await store.authenticateAndSelectProfile(selectedId, pw);
+      if (!res.ok) {
+        renderProfileGate(selectedId, 'login', res.error);
+        return;
+      }
+      gate.remove();
+      render();
+      showToast(`Вы вошли как ${selectedId}`);
+      if (store.isGitHubConfigured() && navigator.onLine) {
+        triggerSync(false);
+      }
+    } catch (err) {
+      renderProfileGate(
+        selectedId,
+        'login',
+        err?.message || 'Не удалось проверить пароль. Попробуйте открыть сайт в Chrome/Safari по HTTPS.'
+      );
     }
   });
 }
@@ -1548,18 +1603,27 @@ function openChangePasswordModal(profileId) {
     `
       <form class="form-stack" id="change-pw-form">
         <p class="modal-text">Минимум 8 символов, заглавная и строчная буквы и цифра. В приватный GitHub уйдёт только новый хеш PBKDF2-SHA256, сам пароль никуда не отправляется.</p>
-        <label class="field">
-          <span>Текущий пароль</span>
-          <input type="password" name="oldPw" required autocomplete="current-password">
-        </label>
-        <label class="field">
-          <span>Новый пароль</span>
-          <input type="password" name="newPw" minlength="8" required autocomplete="new-password">
-        </label>
-        <label class="field">
-          <span>Повторите новый пароль</span>
-          <input type="password" name="confirmPw" minlength="8" required autocomplete="new-password">
-        </label>
+        <div class="field">
+          <label for="cp-old-pw">Текущий пароль</label>
+          <div class="pw-input-wrap">
+            <input id="cp-old-pw" type="password" name="oldPw" required autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="cp-old-pw" aria-label="Показать пароль" aria-pressed="false">${icon('eye', 18)}</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="cp-new-pw">Новый пароль</label>
+          <div class="pw-input-wrap">
+            <input id="cp-new-pw" type="password" name="newPw" minlength="8" required autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="cp-new-pw" aria-label="Показать пароль" aria-pressed="false">${icon('eye', 18)}</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="cp-confirm-pw">Повторите новый пароль</label>
+          <div class="pw-input-wrap">
+            <input id="cp-confirm-pw" type="password" name="confirmPw" minlength="8" required autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="cp-confirm-pw" aria-label="Показать пароль" aria-pressed="false">${icon('eye', 18)}</button>
+          </div>
+        </div>
         <div class="modal-actions">
           <button type="button" class="btn" data-cancel>Отмена</button>
           <button type="submit" class="btn btn-primary">Обновить пароль</button>
@@ -1568,6 +1632,19 @@ function openChangePasswordModal(profileId) {
     `,
     (sheet) => {
       sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
+      sheet.querySelectorAll('[data-toggle-pw]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const targetId = btn.getAttribute('data-toggle-pw');
+          const inp = sheet.querySelector(`#${targetId}`);
+          if (!inp) return;
+          const show = inp.type === 'password';
+          inp.type = show ? 'text' : 'password';
+          btn.innerHTML = icon(show ? 'eyeOff' : 'eye', 18);
+          btn.setAttribute('aria-pressed', String(show));
+          btn.setAttribute('aria-label', show ? 'Скрыть пароль' : 'Показать пароль');
+          inp.focus();
+        });
+      });
       sheet.querySelector('#change-pw-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
@@ -1582,15 +1659,19 @@ function openChangePasswordModal(profileId) {
           showToast('Новые пароли не совпадают', 'error');
           return;
         }
-        const res = await store.changeProfilePassword(profileId, oldPw, newPw);
-        if (!res.ok) {
-          showToast(res.error, 'error');
-          return;
-        }
-        closeModal();
-        showToast('Пароль обновлён');
-        if (store.isGitHubConfigured() && navigator.onLine) {
-          syncAuthHashes(store).catch(() => {});
+        try {
+          const res = await store.changeProfilePassword(profileId, oldPw, newPw);
+          if (!res.ok) {
+            showToast(res.error, 'error');
+            return;
+          }
+          closeModal();
+          showToast('Пароль обновлён');
+          if (store.isGitHubConfigured() && navigator.onLine) {
+            syncAuthHashes(store).catch(() => {});
+          }
+        } catch (err) {
+          showToast(err?.message || 'Не удалось обновить пароль', 'error');
         }
       });
     }
@@ -1602,6 +1683,9 @@ function openFile(path) {
   appState.activeEditorHandle = null;
   appState.activeFilePath = path;
   appState.searchOpen = false;
+  const f = store.getFile(path);
+  const title = f ? (parseDocument(f.content, path).meta.title || path.split('/').pop()) : path.split('/').pop();
+  publishPresence(path, title, true);
   render();
 }
 
@@ -1671,9 +1755,10 @@ async function triggerSync(manual = false) {
   try {
     const res = await syncWithGitHub(store);
     appState.syncState = 'idle';
-    if (manual) {
-      if (res.conflicts > 0) showToast(`Обнаружены конфликты: ${res.conflicts}`, 'error');
-      else if (res.pushed || res.pulled) showToast(`Готово: отправлено ${res.pushed}, получено ${res.pulled}`);
+    if (res.conflicts > 0) {
+      showToast(`Конфликт: сохранены обе версии (${res.conflicts}). Откройте файл для сравнения.`, 'error');
+    } else if (manual) {
+      if (res.pushed || res.pulled) showToast(`Готово: отправлено ${res.pushed}, получено ${res.pulled}`);
       else showToast('Всё уже актуально');
     }
     if (appState.activeEditorHandle) {
@@ -1682,7 +1767,7 @@ async function triggerSync(manual = false) {
     }
     if (res.pulled > 0) renderNav();
     renderTopbar();
-    if (!appState.activeFilePath && (res.pulled > 0 || manual)) renderWorkspace();
+    if (!appState.activeFilePath && (res.pulled > 0 || res.conflicts > 0 || manual)) renderWorkspace();
   } catch (err) {
     appState.syncState = 'error';
     appState.syncError = err.message || 'Ошибка синхронизации';
@@ -2219,42 +2304,51 @@ async function openHistoryModal(file) {
 
 function openConflictModal(file) {
   if (!file.conflict) return;
+  const copyPath = file.conflict.localCopyPath || '';
+  const localText = file.conflict.localContent !== undefined ? file.conflict.localContent : file.content;
+  const remoteText = file.conflict.content !== undefined ? file.conflict.content : file.content;
   openModal(
-    'Конфликт версий',
+    'Конфликт версий (обе сохранены)',
     `
-      <p class="modal-text">Этот файл одновременно изменили вы и ваш соавтор. Выберите, какую версию сохранить (вторую можно предварительно скопировать).</p>
+      <p class="modal-text">Ничего не потерялось: ваша версия сохранена отдельно${copyPath ? ` в <code>${escapeHtml(copyPath)}</code>` : ''}. Выберите, какую версию оставить основной.</p>
       <div class="conflict-grid">
         <div class="conflict-col">
-          <div class="conflict-head">Ваша версия (на устройстве)</div>
-          <pre class="conflict-code">${escapeHtml(file.content)}</pre>
+          <div class="conflict-head">Ваша копия ${copyPath ? `(${escapeHtml(copyPath.split('/').pop())})` : '(на устройстве)'}</div>
+          <pre class="conflict-code">${escapeHtml(localText)}</pre>
         </div>
         <div class="conflict-col">
           <div class="conflict-head">Версия на GitHub</div>
-          <pre class="conflict-code">${escapeHtml(file.conflict.content)}</pre>
+          <pre class="conflict-code">${escapeHtml(remoteText)}</pre>
         </div>
       </div>
       <div class="modal-actions">
-        <button type="button" class="btn" data-take-remote>Принять с GitHub</button>
-        <button type="button" class="btn btn-primary" data-keep-local>Оставить мою</button>
+        ${copyPath ? `<button type="button" class="btn" data-open-copy>Открыть копию</button>` : ''}
+        <button type="button" class="btn" data-take-remote>Оставить с GitHub</button>
+        <button type="button" class="btn btn-primary" data-keep-local>Заменить моей копией</button>
       </div>
     `,
     (sheet) => {
+      sheet.querySelector('[data-open-copy]')?.addEventListener('click', () => {
+        closeModal();
+        openFile(copyPath);
+      });
       sheet.querySelector('[data-take-remote]').addEventListener('click', async () => {
         await store.putFileRecord({
           ...file,
-          content: file.conflict.content,
+          content: remoteText,
           baseSha: file.conflict.sha,
           dirty: false,
           conflict: null,
           lastSyncedAt: Date.now()
         });
         closeModal();
-        showToast('Принята версия с GitHub');
+        showToast('Оставлена версия с GitHub (копия сохранена)');
         render();
       });
       sheet.querySelector('[data-keep-local]').addEventListener('click', async () => {
         const updated = {
           ...file,
+          content: localText,
           baseSha: file.conflict.sha,
           dirty: true,
           conflict: null
@@ -2518,7 +2612,10 @@ async function boot() {
   }
 
   // Flush any pending keystroke save immediately when closing tab, locking phone, or switching app
-  window.addEventListener('pagehide', () => { flushPending(); });
+  window.addEventListener('pagehide', () => {
+    flushPending();
+    publishPresence('', '', true);
+  });
   window.addEventListener('beforeunload', () => { flushPending(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
@@ -2527,6 +2624,16 @@ async function boot() {
       triggerSync(false);
     }
   });
+
+  // Presence heartbeat every 90s while actively editing a file
+  if (presenceTimer) clearInterval(presenceTimer);
+  presenceTimer = setInterval(() => {
+    if (appState.activeFilePath && document.visibilityState === 'visible') {
+      const f = store.getFile(appState.activeFilePath);
+      const title = f ? (parseDocument(f.content, f.path).meta.title || f.path.split('/').pop()) : '';
+      publishPresence(appState.activeFilePath, title, true);
+    }
+  }, 90000);
 
   window.addEventListener('online', () => {
     renderTopbar();

@@ -102,6 +102,7 @@ export function renderBranchBoard(container, branchName, graph, getFile, callbac
     if (n.ending) badges.push('Финал');
     if (n.isDeadEnd && !n.ending) badges.push('Тупик');
 
+    const others = callbacks.getOtherEditors ? callbacks.getOtherEditors(n.path) : [];
     return `
       <article class="board-card ${n.entry ? 'is-entry' : ''} ${n.ending ? 'is-ending' : ''} ${n.conflict ? 'is-conflict' : ''}" data-card-id="${escapeHtml(n.id)}" data-card-path="${escapeHtml(n.path)}">
         <div class="bc-head">
@@ -118,6 +119,7 @@ export function renderBranchBoard(container, branchName, graph, getFile, callbac
         <div class="bc-meta">
           <code>${escapeHtml(n.id)}</code>
           ${n.author ? `<span class="profile-dot is-${escapeHtml(n.author.toLowerCase())}">${escapeHtml(n.author)}</span>` : ''}
+          ${others.length ? `<span class="presence-pill">работает: ${escapeHtml(others.join(', '))}</span>` : ''}
           ${badges.length ? `<span class="bc-flag">${escapeHtml(badges.join(' · '))}</span>` : ''}
           <span class="bc-save" data-bc-save>${file?.dirty ? 'черновик' : 'ок'}</span>
         </div>
@@ -383,6 +385,7 @@ export function renderBranchBoard(container, branchName, graph, getFile, callbac
       if (vp.scale < 0.85) {
         centerOnCard(id, 1, true);
       }
+      callbacks.onFocusCard?.(path, titleInput.value.trim() || id);
     };
     bodyInput.addEventListener('focus', ensureReadableForTyping);
     titleInput.addEventListener('focus', ensureReadableForTyping);

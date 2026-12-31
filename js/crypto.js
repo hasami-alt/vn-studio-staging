@@ -41,15 +41,23 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
+function ensureSubtle() {
+  if (!globalThis.crypto || !globalThis.crypto.subtle) {
+    throw new Error('Браузер заблокировал WebCrypto. Откройте сайт по HTTPS в Chrome или Safari: https://hasami-alt.github.io/vn-studio/');
+  }
+  return globalThis.crypto.subtle;
+}
+
 async function deriveBits(password, saltBytes, iter = PBKDF2_ITERATIONS) {
-  const keyMaterial = await crypto.subtle.importKey(
+  const subtle = ensureSubtle();
+  const keyMaterial = await subtle.importKey(
     'raw',
     new TextEncoder().encode(String(password)),
     'PBKDF2',
     false,
     ['deriveBits']
   );
-  const bits = await crypto.subtle.deriveBits(
+  const bits = await subtle.deriveBits(
     { name: 'PBKDF2', salt: saltBytes, iterations: iter, hash: 'SHA-256' },
     keyMaterial,
     256
@@ -58,14 +66,15 @@ async function deriveBits(password, saltBytes, iter = PBKDF2_ITERATIONS) {
 }
 
 async function deriveAesKey(password, saltBytes, iter = PBKDF2_ITERATIONS) {
-  const keyMaterial = await crypto.subtle.importKey(
+  const subtle = ensureSubtle();
+  const keyMaterial = await subtle.importKey(
     'raw',
     new TextEncoder().encode(String(password)),
     'PBKDF2',
     false,
     ['deriveKey']
   );
-  return crypto.subtle.deriveKey(
+  return subtle.deriveKey(
     { name: 'PBKDF2', salt: saltBytes, iterations: iter, hash: 'SHA-256' },
     keyMaterial,
     { name: 'AES-GCM', length: 256 },
@@ -95,10 +104,11 @@ export async function verifyPasswordRecord(password, record) {
 
 export async function encryptSecret(plaintext, password) {
   if (!plaintext) return null;
+  const subtle = ensureSubtle();
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveAesKey(password, salt, PBKDF2_ITERATIONS);
-  const ct = await crypto.subtle.encrypt(
+  const ct = await subtle.encrypt(
     { name: 'AES-GCM', iv },
     key,
     new TextEncoder().encode(String(plaintext))
@@ -114,11 +124,12 @@ export async function encryptSecret(plaintext, password) {
 
 export async function decryptSecret(encObj, password) {
   if (!encObj || !encObj.ct || !encObj.iv || !encObj.salt) return '';
+  const subtle = ensureSubtle();
   const salt = base64ToBytes(encObj.salt);
   const iv = base64ToBytes(encObj.iv);
   const ct = base64ToBytes(encObj.ct);
   const key = await deriveAesKey(password, salt, encObj.iter || PBKDF2_ITERATIONS);
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+  const pt = await subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
   return new TextDecoder().decode(pt);
 }
 

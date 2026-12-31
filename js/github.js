@@ -288,22 +288,174 @@ export async function syncWorkspaceConfig(store) {
   return true;
 }
 
+const PRESENCE_PATH = 'meta/presence.json';
+const PRESENCE_STALE_MS = 10 * 60 * 1000;
+
+export function buildConflictCopyPath(origPath, author = 'local') {
+  const safeAuthor = String(author || 'local').replace(/[^a-zA-Z0-9_-]/g, '') || 'local';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+  const dotIdx = origPath.lastIndexOf('.');
+  const slashIdx = origPath.lastIndexOf('/');
+  if (dotIdx > slashIdx) {
+    return `${origPath.slice(0, dotIdx)}__conflict_${safeAuthor}_${stamp}${origPath.slice(dotIdx)}`;
+  }
+  return `${origPath}__conflict_${safeAuthor}_${stamp}`;
+}
+
+export async function fetchPresence(store) {
+  const settings = store.getGitHubSettings();
+  if (!settings.owner || !settings.repo || !settings.token || !navigator.onLine) return {};
+  try {
+    const remote = await fetchFileContent(settings, PRESENCE_PATH);
+    const parsed = JSON.parse(remote.content || '{}');
+    store.setPresenceMap(parsed);
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+export async function updatePresence(store, activePath = '', activeTitle = '', retried = false) {
+  const settings = store.getGitHubSettings();
+  const profileId = store.settings.activeProfile;
+  if (!settings.owner || !settings.repo || !settings.token || !navigator.onLine || !profileId) return false;
+
+  let remoteSha = null;
+  let map = {};
+  try {
+    const remote = await fetchFileContent(settings, PRESENCE_PATH);
+    remoteSha = remote.sha;
+    const parsed = JSON.parse(remote.content || '{}');
+    if (parsed && typeof parsed === 'object') map = parsed;
+  } catch {
+    // meta/presence.json does not exist yet
+  }
+
+  const now = Date.now();
+  for (const k of Object.keys(map)) {
+    if (!map[k] || now - (map[k].updatedAt || 0) > PRESENCE_STALE_MS) {
+      delete map[k];
+    }
+  }
+
+  if (activePath) {
+    map[profileId] = { path: activePath, title: activeTitle || activePath.split('/').pop(), updatedAt: now };
+  } else {
+    delete map[profileId];
+  }
+
+  try {
+    await pushFile(
+      settings,
+      { path: PRESENCE_PATH, content: JSON.stringify(map, null, 2), baseSha: remoteSha },
+      `Presence (${profileId})`
+    );
+    store.setPresenceMap(map);
+    return true;
+  } catch (err) {
+    if (err.code === 'CONFLICT' && !retried) {
+      return updatePresence(store, activePath, activeTitle, true);
+    }
+    return false;
+  }
+}
+
 export async function syncWithGitHub(store, options = {}) {
   const settings = store.getGitHubSettings();
   if (!store.isGitHubConfigured()) {
-    return { status: 'unconfigured', pushed: 0, pulled: 0, conflicts: 0 };
+    return { status: 'unconfigured', pushed: 0, pulled: 0, conflicts: 0, conflictCopies: [] };
   }
   if (!navigator.onLine) {
-    return { status: 'offline', pushed: 0, pulled: 0, conflicts: 0 };
+    return { status: 'offline', pushed: 0, pulled: 0, conflicts: 0, conflictCopies: [] };
   }
 
-  // Sync salted PBKDF2 password hashes + custom tabs/categories across devices
+  // Sync salted PBKDF2 password hashes + custom tabs/categories + live presence across devices
   await syncAuthHashes(store).catch(() => {});
   await syncWorkspaceConfig(store).catch(() => {});
+  await fetchPresence(store).catch(() => {});
 
   let pushed = 0;
   let pulled = 0;
   let conflicts = 0;
+  const conflictCopies = [];
+  const pushedThisPass = new Set();
+
+  async function saveBothVersionsOnConflict(localFile, remote) {
+    const localContent = localFile.content || '';
+    const remoteContent = remote ? (remote.content || '') : '';
+
+    // Identical content (e.g. first connect against seeded starter files) -> no false conflict
+    if (!localFile.isBinary && remote && remoteContent.trim() === localContent.trim()) {
+      await store.putFileRecord({
+        ...localFile,
+        baseSha: remote.sha,
+        dirty: false,
+        isNew: false,
+        conflict: null,
+        lastSyncedAt: Date.now()
+      });
+      return false;
+    }
+
+    // Save local version as a separate conflict copy on GitHub AND locally so NOTHING is ever lost
+    const copyPath = buildConflictCopyPath(localFile.path, settings.authorName || 'local');
+    let copySha = null;
+    try {
+      const copyRes = await pushFile(
+        settings,
+        {
+          path: copyPath,
+          content: localContent,
+          isBinary: Boolean(localFile.isBinary),
+          dataUrl: localFile.dataUrl || '',
+          baseSha: null
+        },
+        `Conflict copy of ${localFile.path} (${settings.authorName || 'local'})`
+      );
+      copySha = copyRes.sha;
+    } catch {
+      // Even if remote push of copy fails, still preserve locally as dirty
+    }
+
+    await store.putFileRecord({
+      path: copyPath,
+      content: localContent,
+      size: localFile.size || 0,
+      isBinary: Boolean(localFile.isBinary),
+      mime: localFile.mime || '',
+      name: copyPath.split('/').pop(),
+      dataUrl: localFile.dataUrl || '',
+      baseSha: copySha,
+      dirty: !copySha,
+      isNew: !copySha,
+      deleted: false,
+      conflict: null,
+      updatedAt: Date.now(),
+      lastSyncedAt: copySha ? Date.now() : null
+    });
+
+    // Pull remote version cleanly into original path AND keep visible conflict notice
+    await store.putFileRecord({
+      ...localFile,
+      content: remote ? remoteContent : localContent,
+      baseSha: remote ? remote.sha : localFile.baseSha,
+      dirty: false,
+      isNew: false,
+      conflict: {
+        localCopyPath: copyPath,
+        localContent,
+        content: remoteContent,
+        sha: remote ? remote.sha : null,
+        detectedAt: Date.now()
+      },
+      updatedAt: Date.now(),
+      lastSyncedAt: Date.now()
+    });
+
+    conflictCopies.push({ path: localFile.path, copyPath });
+    pushedThisPass.add(copyPath);
+    return true;
+  }
 
   // 1. Push dirty / deleted local files first
   const appendOnly = settings.appendOnlyBackup !== false;
@@ -336,6 +488,7 @@ export async function syncWithGitHub(store, options = {}) {
         pushed++;
       } else {
         const res = await pushFile(settings, file);
+        pushedThisPass.add(file.path);
         await store.putFileRecord({
           ...file,
           baseSha: res.sha,
@@ -348,11 +501,9 @@ export async function syncWithGitHub(store, options = {}) {
       }
     } catch (err) {
       if (err.code === 'CONFLICT') {
-        conflicts++;
-        await store.putFileRecord({
-          ...file,
-          conflict: err.remote ? { content: err.remote.content, sha: err.remote.sha, detectedAt: Date.now() } : { content: '', sha: null, detectedAt: Date.now() }
-        });
+        const isReal = await saveBothVersionsOnConflict(file, err.remote);
+        if (isReal) conflicts++;
+        else pushed++;
       } else {
         throw err;
       }
@@ -379,7 +530,7 @@ export async function syncWithGitHub(store, options = {}) {
       }
     }
     await store.saveSettings({ lastSyncAt: Date.now() });
-    return { status: 'ok', pushed, pulled, conflicts };
+    return { status: conflicts > 0 ? 'conflict' : 'ok', pushed, pulled, conflicts, conflictCopies };
   }
 
   for (const item of remoteTree) {
@@ -422,31 +573,19 @@ export async function syncWithGitHub(store, options = {}) {
         pulled++;
       } else if (!local.conflict && !local.isBinary) {
         const fetched = await fetchFileContent(settings, item.path);
-        if (fetched.content === local.content) {
-          await store.putFileRecord({
-            ...local,
-            baseSha: fetched.sha,
-            dirty: false,
-            lastSyncedAt: Date.now()
-          });
-        } else {
-          conflicts++;
-          await store.putFileRecord({
-            ...local,
-            conflict: { content: fetched.content, sha: fetched.sha, detectedAt: Date.now() }
-          });
-        }
+        const isReal = await saveBothVersionsOnConflict(local, fetched);
+        if (isReal) conflicts++;
       }
     }
   }
 
-  // 3. Remove clean local files that were deleted remotely (only if they were synced before)
+  // 3. Remove clean local files that were deleted remotely (never remove files pushed in this same sync pass)
   for (const local of store.getFilesList(false)) {
-    if (local.baseSha && !local.dirty && !remoteMap.has(local.path)) {
+    if (local.baseSha && !local.dirty && !remoteMap.has(local.path) && !pushedThisPass.has(local.path)) {
       await store.removeFileRecord(local.path);
     }
   }
 
   await store.saveSettings({ lastSyncAt: Date.now() });
-  return { status: conflicts > 0 ? 'conflict' : 'ok', pushed, pulled, conflicts };
+  return { status: conflicts > 0 ? 'conflict' : 'ok', pushed, pulled, conflicts, conflictCopies };
 }

@@ -130,7 +130,27 @@ class Store {
     this.settings = { ...DEFAULT_SETTINGS };
     this.activeToken = ''; // Decrypted token kept in memory only after password auth
     this.activePasswordMem = ''; // Kept only for current unlocked session to re-encrypt token updates
+    this.presence = {}; // { hsm: { path, title, updatedAt }, tetwel: { ... } }
     this.listeners = new Set();
+  }
+
+  setPresenceMap(map) {
+    this.presence = (map && typeof map === 'object') ? map : {};
+    this.emit('presence');
+  }
+
+  getActiveEditorsForPath(path) {
+    if (!path || !this.presence) return [];
+    const now = Date.now();
+    const TTL = 4 * 60 * 1000;
+    return Object.entries(this.presence)
+      .filter(([, info]) => info && info.path === path && (now - (info.updatedAt || 0) < TTL))
+      .map(([id]) => id);
+  }
+
+  getOtherEditorsForPath(path) {
+    const me = this.settings.activeProfile;
+    return this.getActiveEditorsForPath(path).filter((id) => id !== me);
   }
 
   subscribe(fn) {
@@ -188,12 +208,17 @@ class Store {
   }
 
   async ensureDeviceKey() {
-    let key = await this.getMeta('deviceWrapKey');
-    if (!key && globalThis.crypto?.subtle) {
-      key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-      await this.setMeta('deviceWrapKey', key);
+    let key = null;
+    try {
+      key = await this.getMeta('deviceWrapKey');
+      if (!key && globalThis.crypto?.subtle) {
+        key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        await this.setMeta('deviceWrapKey', key);
+      }
+      this.deviceKey = key || null;
+    } catch {
+      this.deviceKey = null;
     }
-    this.deviceKey = key || null;
   }
 
   async wrapSessionToken(token) {
@@ -343,7 +368,15 @@ class Store {
     }
 
     const rec = this.settings.profilePassRecords?.[profileId] || INITIAL_PASSWORD_RECORDS[profileId];
-    const ok = await verifyPasswordRecord(password, rec);
+    let effectivePassword = String(password || '');
+    let ok = await verifyPasswordRecord(effectivePassword, rec);
+    if (!ok) {
+      const trimmed = effectivePassword.trim();
+      if (trimmed && trimmed !== effectivePassword) {
+        ok = await verifyPasswordRecord(trimmed, rec);
+        if (ok) effectivePassword = trimmed;
+      }
+    }
     if (!ok) {
       const info = await this.recordFailedAttempt(profileId);
       if (info.lockMs > 0) {
@@ -354,13 +387,13 @@ class Store {
     }
 
     await this.resetFailedAttempts(profileId);
-    this.activePasswordMem = password;
+    this.activePasswordMem = effectivePassword;
 
     // Decrypt this profile's personal GitHub token if stored
     let token = '';
     const enc = this.settings.profileTokenEnc?.[profileId];
     if (enc) {
-      token = await decryptSecret(enc, password).catch(() => '');
+      token = await decryptSecret(enc, effectivePassword).catch(() => '');
     } else if (this.settings.profileSessionToken?.[profileId]) {
       token = await this.unwrapSessionToken(this.settings.profileSessionToken[profileId]).catch(() => '');
     }

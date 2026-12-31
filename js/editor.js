@@ -96,12 +96,24 @@ export function renderEditorView(container, file, ctx) {
         </div>
       </div>
 
+      ${ctx.otherEditors?.length ? `
+        <div class="inline-alert is-presence">
+          <div>
+            <strong>Сейчас работает: ${escapeHtml(ctx.otherEditors.join(', '))}</strong> — старайтесь не править один файл одновременно.
+          </div>
+        </div>
+      ` : ''}
+
       ${file.conflict ? `
         <div class="inline-alert is-conflict">
           <div>
-            <strong>Конфликт версий.</strong> Этот файл обновили на другом устройстве.
+            <strong>Конфликт версий: обе версии сохранены.</strong>${file.conflict.localCopyPath ? ` Вторая копия: <code>${escapeHtml(file.conflict.localCopyPath)}</code>` : ''}
           </div>
-          <button type="button" class="btn btn-sm btn-danger" data-action="resolve-conflict">Сравнить</button>
+          <div class="inline-alert-actions">
+            <button type="button" class="btn btn-sm btn-danger" data-action="resolve-conflict">Сравнить</button>
+            ${file.conflict.localCopyPath ? `<button type="button" class="btn btn-sm" data-action="open-conflict-copy">Копия</button>` : ''}
+            <button type="button" class="btn btn-sm" data-action="dismiss-conflict">Понятно</button>
+          </div>
         </div>
       ` : ''}
 
@@ -184,7 +196,7 @@ export function renderEditorView(container, file, ctx) {
           `}
         </div>
         <div class="editor-stats">
-          <span class="word-count">${countWords(state.body)} сл.</span>
+          <span class="word-count">${countWords(state.body)} сл.${ctx.isOnlineSync ? ' · вы работаете здесь' : ''}</span>
           <span class="save-indicator">${file.dirty ? 'Не сохранено' : 'Сохранено'}</span>
         </div>
       </footer>
@@ -700,6 +712,14 @@ export function renderEditorView(container, file, ctx) {
 
   container.querySelector('[data-action="resolve-conflict"]')?.addEventListener('click', () => {
     ctx.onResolveConflict?.(file);
+  });
+
+  container.querySelector('[data-action="open-conflict-copy"]')?.addEventListener('click', () => {
+    if (file.conflict?.localCopyPath) ctx.onOpenConflictCopy?.(file.conflict.localCopyPath);
+  });
+
+  container.querySelector('[data-action="dismiss-conflict"]')?.addEventListener('click', () => {
+    ctx.onDismissConflict?.(file);
   });
 
   // Raw Markdown quick-insert toolbar
