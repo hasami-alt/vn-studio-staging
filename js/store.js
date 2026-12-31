@@ -36,6 +36,7 @@ export const DEFAULT_SETTINGS = {
   },
   appendOnlyBackup: true,
   autoSync: true,
+  customTabs: [], // [{ id, label, folder }]
   theme: 'light',
   lastSyncAt: null,
   projectName: 'Новый проект'
