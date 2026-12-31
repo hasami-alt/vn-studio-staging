@@ -1,49 +1,46 @@
-// Offline-first IndexedDB storage for VN Studio with local version snapshots & staging DB isolation.
+// Offline-first IndexedDB storage (no local snapshots; clean save-on-action + versioned GitHub backup).
 import { STARTER_FILES } from './demoData.js';
+import {
+  INITIAL_PASSWORD_RECORDS,
+  createPasswordRecord,
+  decryptSecret,
+  encryptSecret,
+  verifyPasswordRecord
+} from './crypto.js';
 
 export const IS_STAGING = /staging|preview/i.test(`${location.hostname}${location.pathname}`);
 const DB_NAME = IS_STAGING ? 'vn-studio-staging-db' : 'vn-studio-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const FILES_STORE = 'files';
 const META_STORE = 'meta';
-const SNAPSHOTS_STORE = 'snapshots';
-const MAX_SNAPSHOTS_PER_FILE = 40;
 
 export const PROFILES = [
-  { id: 'hsm', label: 'hsm', initial: 'H', color: 'hsm' },
-  { id: 'tetwel', label: 'tetwel', initial: 'T', color: 'tetwel' }
+  { id: 'hsm', label: 'hsm', initial: 'H', color: 'hsm', githubUser: 'hasami-alt' },
+  { id: 'tetwel', label: 'tetwel', initial: 'T', color: 'tetwel', githubUser: 'tetwel' }
 ];
 
 export const DEFAULT_SETTINGS = {
   owner: 'hasami-alt',
   repo: 'vn-studio-backup',
   branch: 'main',
-  token: '',
   activeProfile: '',
   authorName: '',
-  profileTokens: { hsm: '', tetwel: '' },
-  profilePassHashes: { hsm: '', tetwel: '' },
+  profilePassRecords: {
+    hsm: { ...INITIAL_PASSWORD_RECORDS.hsm },
+    tetwel: { ...INITIAL_PASSWORD_RECORDS.tetwel }
+  },
+  profileTokenEnc: { hsm: null, tetwel: null },
+  profileSessionToken: { hsm: '', tetwel: '' },
+  rateLimits: {
+    hsm: { fails: 0, lockUntil: 0 },
+    tetwel: { fails: 0, lockUntil: 0 }
+  },
   appendOnlyBackup: true,
   autoSync: true,
   theme: 'light',
   lastSyncAt: null,
   projectName: 'Новый проект'
 };
-
-export async function hashProfilePassword(profileId, password) {
-  const input = new TextEncoder().encode(`vn-studio::${profileId}::${String(password)}`);
-  if (globalThis.crypto && globalThis.crypto.subtle) {
-    const buf = await globalThis.crypto.subtle.digest('SHA-256', input);
-    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  // Fallback for non-secure local origins without subtle crypto
-  let h = 2166136261;
-  for (const byte of input) {
-    h ^= byte;
-    h = Math.imul(h, 16777619);
-  }
-  return `fnv-${(h >>> 0).toString(16)}`;
-}
 
 function openDB() {
   return new Promise((resolve, reject) => {
@@ -56,9 +53,9 @@ function openDB() {
       if (!db.objectStoreNames.contains(META_STORE)) {
         db.createObjectStore(META_STORE, { keyPath: 'key' });
       }
-      if (!db.objectStoreNames.contains(SNAPSHOTS_STORE)) {
-        const snapStore = db.createObjectStore(SNAPSHOTS_STORE, { keyPath: 'id' });
-        snapStore.createIndex('by_path', 'path', { unique: false });
+      // Remove legacy local snapshots store completely
+      if (db.objectStoreNames.contains('snapshots')) {
+        db.deleteObjectStore('snapshots');
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -79,6 +76,8 @@ class Store {
     this.db = null;
     this.files = new Map();
     this.settings = { ...DEFAULT_SETTINGS };
+    this.activeToken = ''; // Decrypted token kept in memory only after password auth
+    this.activePasswordMem = ''; // Kept only for current unlocked session to re-encrypt token updates
     this.listeners = new Set();
   }
 
@@ -95,91 +94,56 @@ class Store {
     this.db = await openDB();
     await this.loadAll();
 
-    // Ask browser for persistent storage so scripts aren't evicted under low disk space
+    // Ask browser for persistent storage
     if (navigator.storage && navigator.storage.persist) {
       navigator.storage.persist().catch(() => {});
     }
 
-    // Preload clean starter workspace on first open, or migrate untouched old demo data
-    const initialized = await this.getMeta('initialized');
-    const schemaVersion = await this.getMeta('schemaVersion');
-    const isOldUntouchedDemo = () => {
-      if (this.isGitHubConfigured() || this.files.size === 0) return false;
-      const paths = Array.from(this.files.keys());
-      const hasFakeTrain = this.files.has('03_Script/00_prologue/p01_intro.md') &&
-        this.files.has('02_Characters/anna.md') &&
-        this.files.has('02_Characters/mark.md');
-      const allLocalOnly = paths.every((p) => {
-        const f = this.files.get(p);
-        return f && !f.baseSha;
-      });
-      return hasFakeTrain && allLocalOnly;
-    };
+    // Ensure non-extractable device session key exists (lets trusted browser stay logged in cleanly)
+    await this.ensureDeviceKey();
 
-    if ((!initialized && this.files.size === 0) || (schemaVersion !== 2 && isOldUntouchedDemo())) {
-      await this.clearAllFiles();
+    // Restore decrypted token for remembered active profile in this browser
+    if (this.settings.activeProfile) {
+      const wrapped = this.settings.profileSessionToken?.[this.settings.activeProfile];
+      if (wrapped) {
+        this.activeToken = await this.unwrapSessionToken(wrapped).catch(() => '');
+      }
+    }
+
+    const initialized = await this.getMeta('initialized');
+    if (!initialized && this.files.size === 0) {
       await this.seedStarterFiles(false);
       await this.setMeta('initialized', true);
-      await this.setMeta('schemaVersion', 2);
-    } else if (schemaVersion !== 2) {
-      await this.setMeta('schemaVersion', 2);
     }
     this.emit('init');
   }
 
-  async addSnapshot(path, content, author = '', reason = 'auto') {
-    if (!this.db || !path) return;
-    const list = await this.getSnapshots(path);
-    // Avoid duplicating identical consecutive snapshot
-    if (list.length > 0 && list[0].content === content) return;
-    const entry = {
-      id: `${path}::${Date.now()}::${Math.random().toString(36).slice(2, 6)}`,
-      path,
-      content,
-      author: author || this.settings.activeProfile || '',
-      reason,
-      createdAt: Date.now()
-    };
-    const tx = this.db.transaction(SNAPSHOTS_STORE, 'readwrite');
-    const s = tx.objectStore(SNAPSHOTS_STORE);
-    s.put(entry);
-    // Prune oldest beyond MAX_SNAPSHOTS_PER_FILE
-    if (list.length >= MAX_SNAPSHOTS_PER_FILE) {
-      for (const old of list.slice(MAX_SNAPSHOTS_PER_FILE - 1)) {
-        s.delete(old.id);
-      }
+  async ensureDeviceKey() {
+    let key = await this.getMeta('deviceWrapKey');
+    if (!key && globalThis.crypto?.subtle) {
+      key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      await this.setMeta('deviceWrapKey', key);
     }
-    await txPromise(tx);
+    this.deviceKey = key || null;
   }
 
-  async getSnapshots(path) {
-    if (!this.db || !this.db.objectStoreNames.contains(SNAPSHOTS_STORE)) return [];
-    const tx = this.db.transaction(SNAPSHOTS_STORE, 'readonly');
-    const idx = tx.objectStore(SNAPSHOTS_STORE).index('by_path');
-    const req = idx.getAll(path);
-    const list = await new Promise((resolve, reject) => {
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-    return list.sort((a, b) => b.createdAt - a.createdAt);
+  async wrapSessionToken(token) {
+    if (!token || !this.deviceKey) return '';
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.deviceKey, new TextEncoder().encode(token));
+    const toB64 = (u8) => btoa(String.fromCharCode(...u8));
+    return { iv: toB64(iv), ct: toB64(new Uint8Array(ct)) };
   }
 
-  async getTotalSnapshotCount() {
-    if (!this.db || !this.db.objectStoreNames.contains(SNAPSHOTS_STORE)) return 0;
-    const tx = this.db.transaction(SNAPSHOTS_STORE, 'readonly');
-    const req = tx.objectStore(SNAPSHOTS_STORE).count();
-    return new Promise((resolve) => {
-      req.onsuccess = () => resolve(req.result || 0);
-      req.onerror = () => resolve(0);
-    });
-  }
-
-  async resetToCleanWorkspace() {
-    await this.clearAllFiles();
-    await this.seedStarterFiles(false);
-    await this.setMeta('initialized', true);
-    await this.setMeta('schemaVersion', 2);
-    this.emit('files');
+  async unwrapSessionToken(wrapped) {
+    if (!wrapped || !wrapped.ct || !wrapped.iv || !this.deviceKey) return '';
+    const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: fromB64(wrapped.iv) },
+      this.deviceKey,
+      fromB64(wrapped.ct)
+    );
+    return new TextDecoder().decode(pt);
   }
 
   async getMeta(key) {
@@ -198,8 +162,36 @@ class Store {
   }
 
   async loadAll() {
-    const savedSettings = await this.getMeta('settings');
-    this.settings = { ...DEFAULT_SETTINGS, ...(savedSettings || {}) };
+    const saved = await this.getMeta('settings');
+    const merged = {
+      ...DEFAULT_SETTINGS,
+      ...(saved || {}),
+      profilePassRecords: {
+        hsm: { ...INITIAL_PASSWORD_RECORDS.hsm },
+        tetwel: { ...INITIAL_PASSWORD_RECORDS.tetwel },
+        ...((saved && saved.profilePassRecords) || {})
+      },
+      profileTokenEnc: {
+        hsm: null,
+        tetwel: null,
+        ...((saved && saved.profileTokenEnc) || {})
+      },
+      profileSessionToken: {
+        hsm: '',
+        tetwel: '',
+        ...((saved && saved.profileSessionToken) || {})
+      },
+      rateLimits: {
+        hsm: { fails: 0, lockUntil: 0 },
+        tetwel: { fails: 0, lockUntil: 0 },
+        ...((saved && saved.rateLimits) || {})
+      }
+    };
+    // Ensure plain legacy token is never kept in settings
+    delete merged.token;
+    delete merged.profileTokens;
+    delete merged.profilePassHashes;
+    this.settings = merged;
 
     const tx = this.db.transaction(FILES_STORE, 'readonly');
     const req = tx.objectStore(FILES_STORE).getAll();
@@ -213,60 +205,165 @@ class Store {
   }
 
   async saveSettings(patch) {
-    const next = { ...this.settings, ...patch };
-    if (patch.activeProfile) {
-      next.authorName = patch.activeProfile;
-      const savedToken = next.profileTokens?.[patch.activeProfile];
-      if (savedToken && !patch.token) next.token = savedToken;
-    }
-    if (patch.token !== undefined && next.activeProfile) {
-      next.profileTokens = {
-        ...(next.profileTokens || {}),
-        [next.activeProfile]: patch.token
-      };
-    }
-    this.settings = next;
+    this.settings = { ...this.settings, ...patch };
     await this.setMeta('settings', this.settings);
     this.emit('settings');
   }
 
-  hasProfilePassword(profileId) {
-    return Boolean(this.settings.profilePassHashes?.[profileId]);
-  }
-
-  async setProfilePassword(profileId, password) {
-    const hash = await hashProfilePassword(profileId, password);
-    const nextHashes = {
-      ...(this.settings.profilePassHashes || {}),
-      [profileId]: hash
+  getGitHubSettings() {
+    return {
+      owner: this.settings.owner || 'hasami-alt',
+      repo: this.settings.repo || 'vn-studio-backup',
+      branch: this.settings.branch || 'main',
+      token: this.activeToken || '',
+      authorName: this.settings.activeProfile || '',
+      appendOnlyBackup: this.settings.appendOnlyBackup !== false
     };
-    await this.saveSettings({ profilePassHashes: nextHashes });
-  }
-
-  async verifyProfilePassword(profileId, password) {
-    const stored = this.settings.profilePassHashes?.[profileId];
-    if (!stored) return false;
-    const hash = await hashProfilePassword(profileId, password);
-    return hash === stored;
-  }
-
-  async lockProfile() {
-    await this.saveSettings({ activeProfile: '', authorName: '' });
-  }
-
-  async selectProfile(profileId) {
-    const valid = PROFILES.find((p) => p.id === profileId);
-    if (!valid) return;
-    const savedToken = this.settings.profileTokens?.[valid.id] || this.settings.token || '';
-    await this.saveSettings({
-      activeProfile: valid.id,
-      authorName: valid.id,
-      token: savedToken
-    });
   }
 
   isGitHubConfigured() {
-    return Boolean(this.settings.owner && this.settings.repo && this.settings.token);
+    return Boolean(this.settings.owner && this.settings.repo && this.activeToken);
+  }
+
+  getRateLimitRemainingMs(profileId) {
+    const rl = this.settings.rateLimits?.[profileId];
+    if (!rl || !rl.lockUntil) return 0;
+    return Math.max(0, rl.lockUntil - Date.now());
+  }
+
+  async recordFailedAttempt(profileId) {
+    const cur = this.settings.rateLimits?.[profileId] || { fails: 0, lockUntil: 0 };
+    const fails = cur.fails + 1;
+    let lockMs = 0;
+    if (fails >= 10) lockMs = 5 * 60 * 1000;
+    else if (fails >= 8) lockMs = 2 * 60 * 1000;
+    else if (fails >= 5) lockMs = 30 * 1000;
+
+    const rateLimits = {
+      ...this.settings.rateLimits,
+      [profileId]: { fails, lockUntil: lockMs ? Date.now() + lockMs : 0 }
+    };
+    await this.saveSettings({ rateLimits });
+    return { fails, lockMs };
+  }
+
+  async resetFailedAttempts(profileId) {
+    const rateLimits = {
+      ...this.settings.rateLimits,
+      [profileId]: { fails: 0, lockUntil: 0 }
+    };
+    await this.saveSettings({ rateLimits });
+  }
+
+  async authenticateAndSelectProfile(profileId, password) {
+    const validProfile = PROFILES.find((p) => p.id === profileId);
+    if (!validProfile) return { ok: false, error: 'Неизвестный профиль.' };
+
+    const remain = this.getRateLimitRemainingMs(profileId);
+    if (remain > 0) {
+      return { ok: false, error: `Слишком много попыток. Подождите ${Math.ceil(remain / 1000)} сек.` };
+    }
+
+    const rec = this.settings.profilePassRecords?.[profileId] || INITIAL_PASSWORD_RECORDS[profileId];
+    const ok = await verifyPasswordRecord(password, rec);
+    if (!ok) {
+      const info = await this.recordFailedAttempt(profileId);
+      if (info.lockMs > 0) {
+        return { ok: false, error: `Слишком много неверных попыток. Блокировка на ${Math.round(info.lockMs / 1000)} сек.` };
+      }
+      const left = Math.max(0, 5 - info.fails);
+      return { ok: false, error: `Неверный пароль. Осталось попыток до паузы: ${left}.` };
+    }
+
+    await this.resetFailedAttempts(profileId);
+    this.activePasswordMem = password;
+
+    // Decrypt this profile's personal GitHub token if stored
+    let token = '';
+    const enc = this.settings.profileTokenEnc?.[profileId];
+    if (enc) {
+      token = await decryptSecret(enc, password).catch(() => '');
+    } else if (this.settings.profileSessionToken?.[profileId]) {
+      token = await this.unwrapSessionToken(this.settings.profileSessionToken[profileId]).catch(() => '');
+    }
+    this.activeToken = token;
+
+    const wrapped = token ? await this.wrapSessionToken(token) : '';
+    const profileSessionToken = { ...this.settings.profileSessionToken, [profileId]: wrapped };
+
+    await this.saveSettings({
+      activeProfile: profileId,
+      authorName: profileId,
+      profileSessionToken
+    });
+    return { ok: true };
+  }
+
+  async setProfileToken(profileId, token, passwordOverride = '') {
+    const clean = String(token || '').trim();
+    this.activeToken = clean;
+    const pw = passwordOverride || this.activePasswordMem;
+    const nextEnc = { ...this.settings.profileTokenEnc };
+    if (clean && pw) {
+      nextEnc[profileId] = await encryptSecret(clean, pw);
+    } else if (!clean) {
+      nextEnc[profileId] = null;
+    }
+    const wrapped = clean ? await this.wrapSessionToken(clean) : '';
+    const profileSessionToken = { ...this.settings.profileSessionToken, [profileId]: wrapped };
+    await this.saveSettings({
+      profileTokenEnc: nextEnc,
+      profileSessionToken
+    });
+  }
+
+  async changeProfilePassword(profileId, oldPassword, newPassword) {
+    const rec = this.settings.profilePassRecords?.[profileId] || INITIAL_PASSWORD_RECORDS[profileId];
+    const ok = await verifyPasswordRecord(oldPassword, rec);
+    if (!ok) return { ok: false, error: 'Неверный текущий пароль.' };
+
+    const newRec = await createPasswordRecord(newPassword);
+    const profilePassRecords = {
+      ...this.settings.profilePassRecords,
+      [profileId]: newRec
+    };
+
+    // Re-encrypt this profile's GitHub token with the new password
+    const profileTokenEnc = { ...this.settings.profileTokenEnc };
+    let currentToken = this.activeToken;
+    if (!currentToken && profileTokenEnc[profileId]) {
+      currentToken = await decryptSecret(profileTokenEnc[profileId], oldPassword).catch(() => '');
+    }
+    if (currentToken) {
+      profileTokenEnc[profileId] = await encryptSecret(currentToken, newPassword);
+    }
+
+    this.activePasswordMem = newPassword;
+    await this.saveSettings({ profilePassRecords, profileTokenEnc });
+    return { ok: true, record: newRec };
+  }
+
+  async mergeRemotePasswordRecords(remoteRecords) {
+    if (!remoteRecords || typeof remoteRecords !== 'object') return false;
+    let changed = false;
+    const next = { ...this.settings.profilePassRecords };
+    for (const p of PROFILES) {
+      const rem = remoteRecords[p.id];
+      const loc = next[p.id];
+      if (rem && rem.salt && rem.hash && (rem.updatedAt || 0) > (loc?.updatedAt || 0)) {
+        next[p.id] = {
+          salt: rem.salt,
+          hash: rem.hash,
+          iter: rem.iter || 310000,
+          updatedAt: rem.updatedAt
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      await this.saveSettings({ profilePassRecords: next });
+    }
+    return changed;
   }
 
   getFilesList(includeDeleted = false) {
@@ -333,9 +430,15 @@ class Store {
     this.emit('files');
   }
 
-  async saveLocalEdit(path, content, snapshotReason = 'edit') {
+  async resetToCleanWorkspace() {
+    await this.clearAllFiles();
+    await this.seedStarterFiles(false);
+    await this.setMeta('initialized', true);
+    this.emit('files');
+  }
+
+  async saveLocalEdit(path, content) {
     const existing = this.files.get(path);
-    const now = Date.now();
     const record = {
       path,
       content,
@@ -344,24 +447,16 @@ class Store {
       isNew: existing ? Boolean(existing.isNew && !existing.baseSha) : true,
       deleted: false,
       conflict: existing ? existing.conflict : null,
-      updatedAt: now,
+      updatedAt: Date.now(),
       lastSyncedAt: existing ? existing.lastSyncedAt : null
     };
     await this.putFileRecord(record);
-    // Keep local offline recovery snapshot (throttled: every >= 20s or explicit reason)
-    if (snapshotReason !== 'edit' || !existing || (now - (existing.lastSnapAt || 0) >= 20000)) {
-      await this.addSnapshot(path, content, this.settings.activeProfile || '', snapshotReason).catch(() => {});
-      record.lastSnapAt = now;
-      this.files.set(path, record);
-    }
     return record;
   }
 
   async markDeleted(path) {
     const existing = this.files.get(path);
     if (!existing) return;
-    // Always preserve a snapshot before removing locally
-    await this.addSnapshot(path, existing.content, this.settings.activeProfile || '', 'before_delete').catch(() => {});
     if (!existing.baseSha || !this.isGitHubConfigured()) {
       await this.removeFileRecord(path);
       return;
@@ -370,17 +465,6 @@ class Store {
     existing.dirty = true;
     existing.updatedAt = Date.now();
     await this.putFileRecord(existing);
-  }
-
-  async renameLocalFile(oldPath, newPath, newContent) {
-    const existing = this.files.get(oldPath);
-    const content = newContent !== undefined ? newContent : (existing ? existing.content : '');
-    if (oldPath !== newPath) {
-      await this.saveLocalEdit(newPath, content);
-      if (existing) await this.markDeleted(oldPath);
-    } else {
-      await this.saveLocalEdit(oldPath, content);
-    }
   }
 }
 
