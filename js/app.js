@@ -1965,9 +1965,23 @@ function openSettingsModal() {
 // ---------- Boot ----------
 
 async function boot() {
-  await store.init();
-  applyTheme(store.settings.theme);
-  render();
+  try {
+    await store.init();
+    applyTheme(store.settings.theme);
+    render();
+  } catch (err) {
+    document.body.innerHTML = `
+      <div class="profile-gate">
+        <div class="pg-card">
+          <h1>Не удалось запустить базу</h1>
+          <p class="pg-sub">${escapeHtml(err?.message || 'Закройте другие старые вкладки VN Studio и обновите страницу.')}</p>
+          <button type="button" class="btn btn-primary pg-submit" id="boot-reload-btn">Обновить страницу</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('boot-reload-btn')?.addEventListener('click', () => location.reload());
+    return;
+  }
 
   // Sync automatically on open and when network returns
   if (store.isGitHubConfigured() && navigator.onLine) {
