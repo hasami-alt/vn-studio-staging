@@ -72,6 +72,7 @@ export function serializeDocument(meta = {}, body = '') {
 
 export function getCategory(path) {
   const p = String(path || '').toLowerCase();
+  if (p.startsWith('assets/')) return 'asset';
   if (p.includes('script') || p.includes('scenes') || p.startsWith('03_')) return 'scene';
   if (p.includes('character') || p.startsWith('02_')) return 'character';
   return 'doc';
@@ -262,13 +263,34 @@ function inlineMd(text) {
   return s;
 }
 
-// Render VN-friendly Markdown into clean safe HTML
-export function renderMarkdown(rawBody = '') {
+// Render VN-friendly Markdown into clean safe HTML (supports Obsidian-style ![[file]] embeds)
+export function renderMarkdown(rawBody = '', assetLookup = null) {
   const lines = String(rawBody).replace(/\r\n/g, '\n').split('\n');
   const out = [];
   let inList = false;
   let inTable = false;
   let tableRows = [];
+
+  const renderEmbed = (rawTarget) => {
+    const clean = String(rawTarget || '').trim().split('|')[0].trim();
+    const asset = assetLookup ? assetLookup(clean) : null;
+    if (!asset) {
+      return `<div class="md-asset-missing">Файл не найден: <code>${escapeHtml(clean)}</code></div>`;
+    }
+    const name = asset.name || asset.path.split('/').pop();
+    const mime = asset.mime || '';
+    const src = asset.dataUrl || '';
+    if (/^image\//i.test(mime) || /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(name)) {
+      return `<figure class="md-embed-img" data-open-asset="${escapeHtml(asset.path)}"><img src="${escapeHtml(src)}" alt="${escapeHtml(name)}" loading="lazy"><figcaption>${escapeHtml(name)}</figcaption></figure>`;
+    }
+    if (/^audio\//i.test(mime) || /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(name)) {
+      return `<div class="md-embed-media"><div class="md-embed-head" data-open-asset="${escapeHtml(asset.path)}">${escapeHtml(name)}</div><audio controls preload="metadata" src="${escapeHtml(src)}"></audio></div>`;
+    }
+    if (/^video\//i.test(mime) || /\.(mp4|webm|mov|ogv)$/i.test(name)) {
+      return `<div class="md-embed-media"><video controls preload="metadata" src="${escapeHtml(src)}"></video><div class="md-embed-head" data-open-asset="${escapeHtml(asset.path)}">${escapeHtml(name)}</div></div>`;
+    }
+    return `<button type="button" class="md-embed-file" data-open-asset="${escapeHtml(asset.path)}"><span>${escapeHtml(name)}</span><span class="md-embed-open">Открыть</span></button>`;
+  };
 
   const flushList = () => {
     if (inList) {
@@ -316,6 +338,22 @@ export function renderMarkdown(rawBody = '') {
       flushList();
       const lvl = hMatch[1].length;
       out.push(`<h${lvl}>${inlineMd(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+
+    // Obsidian embed ![[filename.ext]]
+    const obsEmbed = trimmed.match(/^!\[\[([^\]]+)\]\]$/);
+    if (obsEmbed) {
+      flushList();
+      out.push(renderEmbed(obsEmbed[1]));
+      continue;
+    }
+
+    // Markdown image ![alt](assets/filename.ext)
+    const mdImg = trimmed.match(/^!\[[^\]]*\]\(([^)]+)\)$/);
+    if (mdImg && mdImg[1].startsWith('assets/')) {
+      flushList();
+      out.push(renderEmbed(mdImg[1]));
       continue;
     }
 
