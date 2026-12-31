@@ -2304,3 +2304,237 @@ code {
   letter-spacing: 0.04em;
   flex-shrink: 0;
 }
+
+/* ---------- Visual Block Dialogue Editor ---------- */
+
+.blocks-editor {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 14px 12px 48px;
+}
+
+.blocks-empty {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.blocks-empty p {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.blocks-empty-btns {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.blocks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.blk {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.blk:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.blk-dialogue {
+  border-left-color: var(--accent);
+}
+
+.blk-action {
+  border-left-color: var(--text-muted);
+  background: var(--bg);
+}
+
+.blk-stage {
+  border-left-color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.blk-choice {
+  border-left-color: var(--warn);
+}
+
+.blk-next {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.blk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.blk-speaker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 170px;
+}
+
+.blk-speaker-input,
+.blk-emotion-input,
+.blk-inline-input,
+.blk-choice-input,
+.blk-note-input,
+.blk-kind-select,
+.blk-target-select {
+  height: 34px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.blk-speaker-input {
+  font-weight: 700;
+  color: var(--accent);
+  width: 55%;
+  min-width: 105px;
+}
+
+.blk-emotion-input {
+  width: 45%;
+  min-width: 82px;
+  color: var(--text-muted);
+}
+
+.blk-kind-select {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.blk-inline-input {
+  flex: 1;
+  min-width: 130px;
+}
+
+.blk-kind-label {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.blk-kind-label.is-choice {
+  color: var(--warn);
+}
+
+.blk-kind-label.is-next {
+  color: var(--accent);
+}
+
+.blk-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.blk-icon-btn {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.blk-icon-btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.blk-icon-btn.is-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.blk-icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.blk-text {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  resize: none;
+  overflow: hidden;
+}
+
+.blk-text:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.blk-action .blk-text {
+  background: var(--surface);
+  font-style: italic;
+}
+
+.blk-link-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 8px;
+}
+
+.blk-choice-input {
+  width: 100%;
+  font-weight: 600;
+}
+
+.tool-btn.is-primary-tool {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+@media (max-width: 520px) {
+  .blk-link-row {
+    grid-template-columns: 1fr;
+  }
+}
