@@ -1,4 +1,6 @@
-// GitHub REST API client for serverless Markdown storage, sync, conflicts, and commit history.
+import { dataUrlToBase64, guessMimeFromName, isAssetPath } from './assets.js';
+
+// GitHub REST API client for serverless Markdown & binary attachment storage, sync, conflicts, and commit history.
 
 const API_BASE = 'https://api.github.com';
 
@@ -72,9 +74,11 @@ export async function fetchRepoTree(settings) {
     throw new Error(`Не удалось получить список файлов (${res.status})`);
   }
   const data = await res.json();
-  return (data.tree || []).filter(
-    (item) => item.type === 'blob' && item.path.toLowerCase().endsWith('.md')
-  );
+  return (data.tree || []).filter((item) => {
+    if (item.type !== 'blob') return false;
+    const p = item.path;
+    return p.toLowerCase().endsWith('.md') || p.startsWith('assets/');
+  });
 }
 
 export async function fetchFileContent(settings, path, ref) {
@@ -87,6 +91,19 @@ export async function fetchFileContent(settings, path, ref) {
     throw new Error(`Не удалось загрузить ${path} (${res.status})`);
   }
   const data = await res.json();
+  if (isAssetPath(path)) {
+    const cleanB64 = String(data.content || '').replace(/\s+/g, '');
+    const mime = guessMimeFromName(path);
+    return {
+      path: data.path,
+      sha: data.sha,
+      isBinary: true,
+      mime,
+      name: path.split('/').pop(),
+      dataUrl: `data:${mime};base64,${cleanB64}`,
+      content: ''
+    };
+  }
   return {
     path: data.path,
     sha: data.sha,
@@ -98,7 +115,7 @@ export async function pushFile(settings, file, message) {
   const authorSuffix = settings.authorName ? ` (${settings.authorName})` : '';
   const body = {
     message: message || `${file.baseSha ? 'Update' : 'Create'} ${file.path}${authorSuffix}`,
-    content: encodeBase64Utf8(file.content),
+    content: file.isBinary ? dataUrlToBase64(file.dataUrl) : encodeBase64Utf8(file.content),
     branch: settings.branch || 'main'
   };
   if (file.baseSha) body.sha = file.baseSha;
@@ -287,7 +304,11 @@ export async function syncWithGitHub(store, options = {}) {
       const fetched = await fetchFileContent(settings, item.path);
       await store.putFileRecord({
         path: item.path,
-        content: fetched.content,
+        content: fetched.content || '',
+        isBinary: Boolean(fetched.isBinary),
+        mime: fetched.mime || '',
+        name: fetched.name || '',
+        dataUrl: fetched.dataUrl || '',
         baseSha: fetched.sha,
         dirty: false,
         isNew: false,
@@ -302,7 +323,11 @@ export async function syncWithGitHub(store, options = {}) {
         const fetched = await fetchFileContent(settings, item.path);
         await store.putFileRecord({
           ...local,
-          content: fetched.content,
+          content: fetched.content || '',
+          isBinary: Boolean(fetched.isBinary),
+          mime: fetched.mime || local.mime || '',
+          name: fetched.name || local.name || '',
+          dataUrl: fetched.dataUrl || local.dataUrl || '',
           baseSha: fetched.sha,
           conflict: null,
           updatedAt: Date.now(),
