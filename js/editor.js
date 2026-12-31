@@ -43,6 +43,7 @@ export function renderEditorView(container, file, ctx) {
   };
 
   const undoStack = [];
+  const redoStack = [];
   const MAX_UNDO = 60;
   let lastTypingSnapAt = 0;
 
@@ -71,6 +72,9 @@ export function renderEditorView(container, file, ctx) {
         <div class="editor-subbar-actions">
           <button type="button" class="icon-btn" data-action="undo" title="Отменить действие (Ctrl+Z)" aria-label="Отменить действие" disabled>
             ${icon('undo', 18)}
+          </button>
+          <button type="button" class="icon-btn" data-action="redo" title="Повторить действие (Ctrl+Y)" aria-label="Повторить действие" disabled>
+            ${icon('redo', 18)}
           </button>
           ${isScene ? `
           <button type="button" class="icon-btn" data-action="play-scene" title="Проиграть с этой сцены" aria-label="Проиграть">
@@ -196,31 +200,19 @@ export function renderEditorView(container, file, ctx) {
   const blocksToolbar = container.querySelector('.blocks-toolbar');
   const mdToolbar = container.querySelector('.md-toolbar');
   const undoBtn = container.querySelector('[data-action="undo"]');
+  const redoBtn = container.querySelector('[data-action="redo"]');
 
-  const updateUndoBtn = () => {
+  const currentSnap = () => ({
+    body: state.body,
+    meta: JSON.parse(JSON.stringify(state.meta))
+  });
+
+  const updateHistoryBtns = () => {
     if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+    if (redoBtn) redoBtn.disabled = redoStack.length === 0;
   };
 
-  const pushUndo = (force = true) => {
-    const now = Date.now();
-    if (!force && now - lastTypingSnapAt < 800) return;
-    const snap = {
-      body: state.body,
-      meta: JSON.parse(JSON.stringify(state.meta))
-    };
-    const top = undoStack[undoStack.length - 1];
-    if (top && top.body === snap.body && JSON.stringify(top.meta) === JSON.stringify(snap.meta)) {
-      return;
-    }
-    undoStack.push(snap);
-    if (undoStack.length > MAX_UNDO) undoStack.shift();
-    lastTypingSnapAt = now;
-    updateUndoBtn();
-  };
-
-  const performUndo = () => {
-    if (undoStack.length === 0) return;
-    const snap = undoStack.pop();
+  const applySnap = (snap) => {
     state.body = snap.body;
     state.meta = snap.meta;
     textarea.value = state.body;
@@ -229,17 +221,56 @@ export function renderEditorView(container, file, ctx) {
     if (state.mode === 'blocks') renderBlocks();
     else if (state.mode === 'preview') updatePreview();
     emitChange();
-    updateUndoBtn();
+    updateHistoryBtns();
+  };
+
+  const pushUndo = (force = true) => {
+    const now = Date.now();
+    if (!force && now - lastTypingSnapAt < 800) return;
+    const snap = currentSnap();
+    const top = undoStack[undoStack.length - 1];
+    if (top && top.body === snap.body && JSON.stringify(top.meta) === JSON.stringify(snap.meta)) {
+      return;
+    }
+    undoStack.push(snap);
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+    redoStack.length = 0;
+    lastTypingSnapAt = now;
+    updateHistoryBtns();
+  };
+
+  const performUndo = () => {
+    if (undoStack.length === 0) return;
+    redoStack.push(currentSnap());
+    if (redoStack.length > MAX_UNDO) redoStack.shift();
+    const snap = undoStack.pop();
+    applySnap(snap);
     ctx.onUndoToast?.();
   };
 
+  const performRedo = () => {
+    if (redoStack.length === 0) return;
+    undoStack.push(currentSnap());
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+    const snap = redoStack.pop();
+    applySnap(snap);
+    ctx.onRedoToast?.();
+  };
+
   const onEditorKeydown = (e) => {
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+    const key = e.key.toLowerCase();
+    if (!e.shiftKey && key === 'z') {
       if (undoStack.length === 0) return;
       e.preventDefault();
       performUndo();
+    } else if ((e.shiftKey && key === 'z') || (!e.shiftKey && key === 'y')) {
+      if (redoStack.length === 0) return;
+      e.preventDefault();
+      performRedo();
     }
   };
   document.addEventListener('keydown', onEditorKeydown);
@@ -644,6 +675,7 @@ export function renderEditorView(container, file, ctx) {
   });
 
   undoBtn?.addEventListener('click', performUndo);
+  redoBtn?.addEventListener('click', performRedo);
 
   container.querySelector('[data-action="play-scene"]')?.addEventListener('click', () => {
     ctx.onPlayScene?.(state.meta.id || file.path.split('/').pop().replace(/\.md$/i, ''));
