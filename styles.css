@@ -240,6 +240,12 @@ code {
   color: var(--text);
 }
 
+.icon-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+  pointer-events: none;
+}
+
 .icon-btn.danger-hover:hover {
   background: var(--danger-soft);
   color: var(--danger);
@@ -2831,4 +2837,55 @@ code {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.asset-text-preview {
+  width: 100%;
+  max-height: 60dvh;
+  margin: 0;
+  padding: 14px 16px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  align-self: stretch;
+  text-align: left;
+  color: var(--text);
+}
+
+.mobile-custom-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0 10px;
+  scrollbar-width: none;
+}
+
+.mobile-custom-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-custom-tabs .filter-item.is-add {
+  border: 1px dashed var(--border);
+  opacity: 0.8;
+}
+
+@media (min-width: 860px) {
+  .mobile-custom-tabs {
+    display: none;
+  }
+}
+
+.settings-link {
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.settings-link:hover {
+  text-decoration: underline;
 }
