@@ -77,7 +77,10 @@ export async function fetchRepoTree(settings) {
   return (data.tree || []).filter((item) => {
     if (item.type !== 'blob') return false;
     const p = item.path;
-    return p.toLowerCase().endsWith('.md') || p.startsWith('assets/');
+    const lower = p.toLowerCase();
+    // Ignore repo meta files so they don't clutter Документы
+    if (lower === 'readme.md' || lower === 'ai_rules.md') return false;
+    return lower.endsWith('.md') || p.startsWith('assets/');
   });
 }
 
@@ -91,23 +94,37 @@ export async function fetchFileContent(settings, path, ref) {
     throw new Error(`Не удалось загрузить ${path} (${res.status})`);
   }
   const data = await res.json();
+  let rawB64 = String(data.content || '').replace(/\s+/g, '');
+
+  // GitHub /contents omits content for files > 1 MB; fall back to Git Blobs API cleanly
+  if (!rawB64 && data.sha) {
+    const blobRes = await ghFetch(
+      settings,
+      `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/git/blobs/${encodeURIComponent(data.sha)}`
+    );
+    if (blobRes.ok) {
+      const blobData = await blobRes.json();
+      rawB64 = String(blobData.content || '').replace(/\s+/g, '');
+    }
+  }
+
   if (isAssetPath(path)) {
-    const cleanB64 = String(data.content || '').replace(/\s+/g, '');
     const mime = guessMimeFromName(path);
     return {
       path: data.path,
       sha: data.sha,
+      size: data.size || 0,
       isBinary: true,
       mime,
       name: path.split('/').pop(),
-      dataUrl: `data:${mime};base64,${cleanB64}`,
+      dataUrl: `data:${mime};base64,${rawB64}`,
       content: ''
     };
   }
   return {
     path: data.path,
     sha: data.sha,
-    content: decodeBase64Utf8(data.content)
+    content: decodeBase64Utf8(rawB64)
   };
 }
 
@@ -224,6 +241,53 @@ export async function syncAuthHashes(store) {
   return true;
 }
 
+export async function syncWorkspaceConfig(store) {
+  const settings = store.getGitHubSettings();
+  if (!settings.owner || !settings.repo || !settings.token || !navigator.onLine) return false;
+  const cfgPath = 'meta/workspace.json';
+  let remoteSha = null;
+  let remoteCfg = null;
+
+  try {
+    const remote = await fetchFileContent(settings, cfgPath);
+    remoteSha = remote.sha;
+    remoteCfg = JSON.parse(remote.content);
+  } catch {
+    // meta/workspace.json does not exist yet
+  }
+
+  const locUpdated = store.settings.workspaceConfigUpdatedAt || 0;
+  const remUpdated = remoteCfg?.updatedAt || 0;
+
+  if (remoteCfg && remUpdated > locUpdated) {
+    const patch = { workspaceConfigUpdatedAt: remUpdated };
+    if (Array.isArray(remoteCfg.customTabs)) patch.customTabs = remoteCfg.customTabs;
+    if (Array.isArray(remoteCfg.docCategories) && remoteCfg.docCategories.length > 0) {
+      patch.docCategories = remoteCfg.docCategories;
+    }
+    await store.saveSettings(patch);
+    return true;
+  }
+
+  if (!remoteCfg || locUpdated > remUpdated) {
+    const payload = JSON.stringify(
+      {
+        customTabs: store.settings.customTabs || [],
+        docCategories: store.settings.docCategories || [],
+        updatedAt: locUpdated || Date.now()
+      },
+      null,
+      2
+    );
+    await pushFile(
+      settings,
+      { path: cfgPath, content: payload, baseSha: remoteSha },
+      `Update workspace config (${settings.authorName || 'sync'})`
+    ).catch(() => {});
+  }
+  return true;
+}
+
 export async function syncWithGitHub(store, options = {}) {
   const settings = store.getGitHubSettings();
   if (!store.isGitHubConfigured()) {
@@ -233,8 +297,9 @@ export async function syncWithGitHub(store, options = {}) {
     return { status: 'offline', pushed: 0, pulled: 0, conflicts: 0 };
   }
 
-  // Sync ONLY salted PBKDF2 password hashes (never plaintext passwords)
+  // Sync salted PBKDF2 password hashes + custom tabs/categories across devices
   await syncAuthHashes(store).catch(() => {});
+  await syncWorkspaceConfig(store).catch(() => {});
 
   let pushed = 0;
   let pulled = 0;
@@ -247,28 +312,28 @@ export async function syncWithGitHub(store, options = {}) {
     if (file.conflict && !options.forceResolve) continue;
     try {
       if (file.deleted) {
-        if (appendOnly) {
-          // Append-only backup mode: NEVER delete from the private backup repo.
-          // Preserve a copy inside 99_Archive/ so history stays strictly intact.
-          if (file.baseSha) {
+        if (file.baseSha) {
+          if (appendOnly) {
+            // Preserve archived copy inside 99_Archive/ (both text and binary!), then remove live path
             const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
             const baseName = file.path.split('/').pop();
             const archivePath = `99_Archive/${stamp}_${baseName}`;
             await pushFile(
               settings,
-              { path: archivePath, content: file.content, baseSha: null },
+              {
+                path: archivePath,
+                content: file.content || '',
+                isBinary: Boolean(file.isBinary),
+                dataUrl: file.dataUrl || '',
+                baseSha: null
+              },
               `Archive ${file.path} -> ${archivePath}${settings.authorName ? ` (${settings.authorName})` : ''}`
             );
           }
-          await store.removeFileRecord(file.path);
-          pushed++;
-        } else {
-          if (file.baseSha) {
-            await deleteRemoteFile(settings, file);
-          }
-          await store.removeFileRecord(file.path);
-          pushed++;
+          await deleteRemoteFile(settings, file);
         }
+        await store.removeFileRecord(file.path);
+        pushed++;
       } else {
         const res = await pushFile(settings, file);
         await store.putFileRecord({
@@ -298,6 +363,25 @@ export async function syncWithGitHub(store, options = {}) {
   const remoteTree = await fetchRepoTree(settings);
   const remoteMap = new Map(remoteTree.map((item) => [item.path, item.sha]));
 
+  // If remote backup repo is brand-new (0 project files) and we have clean local starter files, push them automatically
+  if (remoteTree.length === 0) {
+    for (const local of store.getFilesList(false)) {
+      if (!local.baseSha && !local.deleted) {
+        const res = await pushFile(settings, local, `Init ${local.path}${settings.authorName ? ` (${settings.authorName})` : ''}`);
+        await store.putFileRecord({
+          ...local,
+          baseSha: res.sha,
+          dirty: false,
+          isNew: false,
+          lastSyncedAt: Date.now()
+        });
+        pushed++;
+      }
+    }
+    await store.saveSettings({ lastSyncAt: Date.now() });
+    return { status: 'ok', pushed, pulled, conflicts };
+  }
+
   for (const item of remoteTree) {
     const local = store.getFile(item.path);
     if (!local) {
@@ -305,6 +389,7 @@ export async function syncWithGitHub(store, options = {}) {
       await store.putFileRecord({
         path: item.path,
         content: fetched.content || '',
+        size: fetched.size || 0,
         isBinary: Boolean(fetched.isBinary),
         mime: fetched.mime || '',
         name: fetched.name || '',
@@ -324,6 +409,7 @@ export async function syncWithGitHub(store, options = {}) {
         await store.putFileRecord({
           ...local,
           content: fetched.content || '',
+          size: fetched.size || local.size || 0,
           isBinary: Boolean(fetched.isBinary),
           mime: fetched.mime || local.mime || '',
           name: fetched.name || local.name || '',
@@ -334,7 +420,7 @@ export async function syncWithGitHub(store, options = {}) {
           lastSyncedAt: Date.now()
         });
         pulled++;
-      } else if (!local.conflict) {
+      } else if (!local.conflict && !local.isBinary) {
         const fetched = await fetchFileContent(settings, item.path);
         if (fetched.content === local.content) {
           await store.putFileRecord({
