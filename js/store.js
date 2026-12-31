@@ -18,6 +18,22 @@ export const PROFILES = [
   { id: 'tetwel', label: 'tetwel', initial: 'T', color: 'tetwel', githubUser: 'tetwel' }
 ];
 
+export const DEFAULT_DOC_CATEGORIES = [
+  { id: '00_Meta', label: 'Концепт и правила' },
+  { id: '01_World', label: 'Лор и мир' },
+  { id: '01_Locations', label: 'Локации' },
+  { id: '01_Timeline', label: 'Хронология' },
+  { id: '02_Factions', label: 'Фракции и группы' },
+  { id: '03_Plot', label: 'Сюжет и арки' },
+  { id: '03_Endings', label: 'Концовки' },
+  { id: '04_Art', label: 'Арт, спрайты и CG' },
+  { id: '04_Audio', label: 'Музыка и звуки' },
+  { id: '04_UI', label: 'Интерфейс и механики' },
+  { id: '05_Tech', label: 'Техническое и код' },
+  { id: '06_Notes', label: 'Идеи и заметки' },
+  { id: '99_Archive', label: 'Архив' }
+];
+
 export const DEFAULT_SETTINGS = {
   owner: 'hasami-alt',
   repo: 'vn-studio-backup',
@@ -37,6 +53,7 @@ export const DEFAULT_SETTINGS = {
   appendOnlyBackup: true,
   autoSync: true,
   customTabs: [], // [{ id, label, folder }]
+  docCategories: DEFAULT_DOC_CATEGORIES.map((c) => ({ ...c })),
   theme: 'light',
   lastSyncAt: null,
   projectName: 'Новый проект'
@@ -219,7 +236,10 @@ class Store {
         hsm: { fails: 0, lockUntil: 0 },
         tetwel: { fails: 0, lockUntil: 0 },
         ...((saved && saved.rateLimits) || {})
-      }
+      },
+      docCategories: (saved && Array.isArray(saved.docCategories) && saved.docCategories.length > 0)
+        ? saved.docCategories
+        : DEFAULT_DOC_CATEGORIES.map((c) => ({ ...c }))
     };
     // Ensure plain legacy token is never kept in settings
     delete merged.token;
