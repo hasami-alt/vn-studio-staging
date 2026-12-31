@@ -44,6 +44,7 @@ export const DEFAULT_SETTINGS = {
 
 function openDB() {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -58,8 +59,30 @@ function openDB() {
         db.deleteObjectStore('snapshots');
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      // Another older tab holds v2 open — fall back to opening existing version so the app never hangs blank
+      const fb = indexedDB.open(DB_NAME);
+      fb.onsuccess = () => {
+        const db = fb.result;
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+      fb.onerror = () => reject(fb.error || new Error('IndexedDB blocked by another tab'));
+    };
+    req.onsuccess = () => {
+      if (settled) return;
+      settled = true;
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(req.error);
+    };
   });
 }
 
